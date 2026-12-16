@@ -160,6 +160,7 @@ def read_cpu_model():
 
 
 DISK_PATH, DISK_TITLE = "/", "Disk (/)"
+DISK_UNIT = 1024  # bytes per KB on the Disk card
 
 
 PAGE = os.sysconf("SC_PAGE_SIZE")
@@ -246,10 +247,6 @@ class ProcTaskInfo(ctypes.Structure):  # struct proc_taskinfo, <sys/proc_info.h>
                 ("pti_threadnum", I32), ("pti_numrunning", I32), ("pti_priority", I32)]
 
 
-class MachTimebaseInfo(ctypes.Structure):  # struct mach_timebase_info, <mach/mach_time.h>
-    _fields_ = [("numer", U32), ("denom", U32)]
-
-
 class Timeval(ctypes.Structure):  # struct timeval, <sys/_types/_timeval.h>
     _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", I32)]
 
@@ -308,6 +305,7 @@ def mac_read_net_bytes():
     # one RTM_IFINFO2 message per interface, carrying 64-bit counters, each followed by its addresses.
     # macOS rounds these counters down to whole KB for apps like Pulse (only netstat & co. see exact ones).
     rx = tx = off = 0
+    seen = set()
     while off < size.value:
         msglen, _version, kind = struct.unpack_from("HBB", buf, off)
         if msglen == 0:
@@ -315,10 +313,38 @@ def mac_read_net_bytes():
         if kind == RTM_IFINFO2:
             ifm = IfMsgHdr2.from_buffer(buf, off)
             if not ifm.ifm_flags & IFF_LOOPBACK:
-                rx += ifm.ifm_data.ifi_ibytes
-                tx += ifm.ifm_data.ifi_obytes
+                seen.add(ifm.ifm_index)
+                rx += _net_total(ifm.ifm_index, 0, ifm.ifm_data.ifi_ibytes)
+                tx += _net_total(ifm.ifm_index, 1, ifm.ifm_data.ifi_obytes)
         off += msglen
+    for key in [k for k in _net_counters if k[0] not in seen]:  # interfaces that went away
+        del _net_counters[key]
     return rx, tx
+
+
+# (interface index, 0 = received / 1 = sent) -> [last counter from the kernel, running total]
+_net_counters = {}
+
+
+def _net_total(index, direction, counter):
+    """The interface's byte count, carried on past the kernel counter wrapping around.
+
+    Some apps (e.g. Homebrew's Python) get only the low 32 bits of each counter, so it wraps every 4 GiB.
+    Only the change between two readings matters to Pulse, so the total starts from the first counter.
+    """
+    entry = _net_counters.get((index, direction))
+    if entry is None:
+        _net_counters[(index, direction)] = [counter, counter]
+        return counter
+    last, total = entry
+    if counter >= last:
+        total += counter - last
+    elif last - counter > 1 << 31:  # wrapped past 2**32 (a reset back to 0 drops far less)
+        total += counter + (1 << 32) - last
+    else:  # counter was reset: start counting again from 0
+        total += counter
+    entry[:] = [counter, total]
+    return total
 
 
 def mac_read_cpu_temp():
@@ -392,8 +418,8 @@ def mac_read_processes():
             continue
         if _libc.proc_name(pid, name, ctypes.sizeof(name)) <= 0:
             continue
-        # CPU times come in mach absolute time units: to nanoseconds, then to Linux-style clock ticks
-        ns = (info.pti_total_user + info.pti_total_system) * _TIMEBASE.numer // _TIMEBASE.denom
+        # CPU times come in the hardware timebase's ticks: to nanoseconds, then to Linux-style clock ticks
+        ns = (info.pti_total_user + info.pti_total_system) * 1_000_000_000 // _TB_HZ
         procs[pid] = (name.value.decode(errors="replace"), ns * CLK // 1_000_000_000,
                       info.pti_resident_size)
     return procs
@@ -416,12 +442,12 @@ if IS_MAC:
     _libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
                                    ctypes.c_int]
     _libc.proc_name.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-    _libc.mach_timebase_info.argtypes = [ctypes.POINTER(MachTimebaseInfo)]
     _HOST = _libc.mach_host_self()  # asked once: each call takes another reference on the port
     _TASK = ctypes.c_uint.in_dll(_libc, "mach_task_self_").value
     _VM_PAGE = ctypes.c_size_t.in_dll(_libc, "vm_kernel_page_size").value  # 16 KB on Apple Silicon
-    _TIMEBASE = MachTimebaseInfo()
-    _libc.mach_timebase_info(ctypes.byref(_TIMEBASE))
+    # ticks per second of process CPU times: 24 MHz on Apple Silicon, 1 GHz (ns) on Intel. Not
+    # mach_timebase_info, which says 1/1 under Rosetta although the times stay in 24 MHz ticks.
+    _TB_HZ = mac_sysctl("hw.tbfrequency", ctypes.c_uint64()).value
 
     read_cpu_times = mac_read_cpu_times
     read_meminfo = mac_read_meminfo
@@ -434,16 +460,17 @@ if IS_MAC:
     read_processes = mac_read_processes
     if os.path.isdir(MAC_DATA_VOLUME):  # "/" is the small read-only system volume
         DISK_PATH, DISK_TITLE = MAC_DATA_VOLUME, "Disk"
+    DISK_UNIT = 1000  # as Finder and System Settings count disks (memory stays in 1024s, as Activity Monitor)
 
 
-def human_bytes(n, per_sec=False):
+def human_bytes(n, per_sec=False, base=1024):
     units = ["B", "KB", "MB", "GB", "TB"]
     n = float(n)
     for u in units:
-        if n < 1024 or u == units[-1]:
+        if n < base or u == units[-1]:
             s = f"{n:.0f} {u}" if u in ("B", "KB") else f"{n:.1f} {u}"
             return s + ("/s" if per_sec else "")
-        n /= 1024
+        n /= base
 
 
 # ---------------------------------------------------------------- widgets
@@ -593,6 +620,15 @@ window.pulse.dark {
 }
 .pulse .glass-list list.boxed-list > row { border-bottom-color: rgba(52, 40, 130, 0.08); }
 .pulse.dark .glass-list list.boxed-list > row { border-bottom-color: rgba(255, 255, 255, 0.07); }
+/* the end rows take the list's rounder corners, so their focus ring and hover stay inside it */
+.pulse .glass-list list.boxed-list > row:first-child {
+  border-top-left-radius: 20px;
+  border-top-right-radius: 20px;
+}
+.pulse .glass-list list.boxed-list > row:last-child {
+  border-bottom-left-radius: 20px;
+  border-bottom-right-radius: 20px;
+}
 
 /* dimmed text stays readable on the glass */
 .pulse .dim-label, .pulse .dimmed, .pulse row label.subtitle { opacity: 0.75; }
@@ -631,11 +667,12 @@ class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Pulse")
         self.set_default_size(820, 720)
-        self.add_css_class("pulse")
-        # the glass colours follow the system's light or dark style, also when it changes later
+        # the glass colours follow the system's light or dark style, also when it changes later,
+        # and High Contrast turns the glass off
         style = Adw.StyleManager.get_default()
-        style.connect("notify::dark", self._on_dark)
-        self._on_dark(style)
+        style.connect("notify::dark", self._on_style)
+        style.connect("notify::high-contrast", self._on_style)
+        self._on_style(style)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -754,11 +791,13 @@ class PulseWindow(Adw.ApplicationWindow):
         GLib.timeout_add(REFRESH_MS, self._tick)
 
     # ------------------------------------------------------------ updates
-    def _on_dark(self, style, *_):
-        if style.get_dark():
-            self.add_css_class("dark")
-        else:
-            self.remove_css_class("dark")
+    def _on_style(self, style, *_):
+        # High Contrast gets libadwaita's own plain look: without .pulse none of the glass rules apply
+        for cls, on in (("pulse", not style.get_high_contrast()), ("dark", style.get_dark())):
+            if on:
+                self.add_css_class(cls)
+            else:
+                self.remove_css_class(cls)
 
     def _on_pause(self, btn):
         self.paused = btn.get_active()
@@ -823,7 +862,8 @@ class PulseWindow(Adw.ApplicationWindow):
         du = shutil.disk_usage(DISK_PATH)
         self.disk_val.set_label(f"{du.used / du.total * 100:.0f}%")
         self.disk_bar.set_value(du.used / du.total)
-        self.disk_sub.set_label(f"{human_bytes(du.free)} free of {human_bytes(du.total)}")
+        self.disk_sub.set_label(
+            f"{human_bytes(du.free, base=DISK_UNIT)} free of {human_bytes(du.total, base=DISK_UNIT)}")
 
         # Network
         rx, tx = read_net_bytes()
