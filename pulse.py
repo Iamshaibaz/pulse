@@ -387,10 +387,11 @@ class PulseWindow(Adw.ApplicationWindow):
     def _tick(self):
         try:
             if self.paused:
+                now = time.monotonic()
                 self.prev_cpu = read_cpu_times()
                 self.prev_net = read_net_bytes()
                 self.prev_procs = read_processes()
-                self.prev_time = time.monotonic()
+                self.prev_time = now
             else:
                 self._update()
         except Exception as e:  # never let one bad read kill the timer
