@@ -5,6 +5,8 @@ A lightweight live system monitor for Linux, built with GTK4 and libadwaita.
 Pulse shows:
 - CPU usage, with a 60-second history graph
 - Memory use
+- Disk space used and free
+- Swap use
 - Network download and upload speed
 - CPU temperature
 - Battery, uptime, and system info
