@@ -385,10 +385,15 @@ class PulseWindow(Adw.ApplicationWindow):
         btn.set_tooltip_text("Resume updates" if self.paused else "Pause updates")
 
     def _tick(self):
-        if self.paused:
-            return True
         try:
-            self._update()
+            if self.paused:
+                now = time.monotonic()
+                self.prev_cpu = read_cpu_times()
+                self.prev_net = read_net_bytes()
+                self.prev_procs = read_processes()
+                self.prev_time = now
+            else:
+                self._update()
         except Exception as e:  # never let one bad read kill the timer
             print("Pulse update error:", e)
         return True
