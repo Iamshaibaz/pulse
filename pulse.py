@@ -374,7 +374,8 @@ class PulseWindow(Adw.ApplicationWindow):
         self.ncores = len(self.core_bars)
 
         self.paused = False
-        self._tick()
+        # No update right away: the readings above are only milliseconds old, which would make the
+        # first CPU, network and process numbers wrong. The timer's first update comes a full interval later.
         GLib.timeout_add(REFRESH_MS, self._tick)
 
     # ------------------------------------------------------------ updates
