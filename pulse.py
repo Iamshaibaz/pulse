@@ -6,6 +6,7 @@ ctypes. Either way it needs no extra packages.
 """
 import os
 import sys
+import math
 import time
 import ctypes
 import shutil
@@ -15,6 +16,11 @@ import platform
 import subprocess
 
 import gi
+
+try:
+    import cairo  # pycairo: PyGObject can't call the graph's draw function without it anyway
+except ImportError:
+    cairo = None
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -455,39 +461,66 @@ class CpuGraph(Gtk.DrawingArea):
 
     def _draw(self, area, cr, w, h):
         color = self.get_color()
-        # grid lines
-        cr.set_source_rgba(color.red, color.green, color.blue, 0.08)
+        # grid lines, on whole pixels so they stay crisp
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.10)
         for i in range(1, 4):
-            y = h * i / 4
+            y = round(h * i / 4) + 0.5
             cr.move_to(0, y)
             cr.line_to(w, y)
         cr.set_line_width(1)
         cr.stroke()
 
-        step = w / (HISTORY - 1)
-        pts = [(i * step, h - (v / 100) * (h - 4) - 2) for i, v in enumerate(self.values)]
-        accent = (0.21, 0.52, 0.89)
-        # filled area
-        cr.move_to(0, h)
-        for x, y in pts:
-            cr.line_to(x, y)
-        cr.line_to(w, h)
+        pad = 5  # room for the dot on the newest value
+        step = max(w - pad, 1) / (HISTORY - 1)
+        pts = [(i * step, h - (v / 100) * (h - 2 * pad) - pad) for i, v in enumerate(self.values)]
+        # filled area: violet fading to clear, under a smooth curve
+        self._curve(cr, pts)
+        cr.line_to(pts[-1][0], h)
+        cr.line_to(0, h)
         cr.close_path()
-        cr.set_source_rgba(*accent, 0.18)
+        fill = cairo.LinearGradient(0, 0, 0, h)
+        fill.add_color_stop_rgba(0, 0.49, 0.36, 1.0, 0.42)
+        fill.add_color_stop_rgba(1, 0.24, 0.70, 1.0, 0.0)
+        cr.set_source(fill)
         cr.fill()
-        # line
-        cr.move_to(*pts[0])
-        for x, y in pts[1:]:
-            cr.line_to(x, y)
-        cr.set_source_rgba(*accent, 1)
-        cr.set_line_width(2)
+        # line: cyan for old values through violet to pink for the newest
+        self._curve(cr, pts)
+        line = cairo.LinearGradient(0, 0, w, 0)
+        line.add_color_stop_rgb(0, 0.13, 0.72, 0.95)
+        line.add_color_stop_rgb(0.55, 0.47, 0.35, 1.0)
+        line.add_color_stop_rgb(1, 0.93, 0.29, 0.60)
+        cr.set_source(line)
+        cr.set_line_width(2.5)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.stroke()
+        # newest value: a dot with a soft halo
+        x, y = pts[-1]
+        cr.arc(x, y, 5, 0, math.tau)
+        cr.set_source_rgba(0.93, 0.29, 0.60, 0.25)
+        cr.fill()
+        cr.arc(x, y, 2.5, 0, math.tau)
+        cr.set_source_rgb(0.93, 0.29, 0.60)
+        cr.fill()
+
+    @staticmethod
+    def _curve(cr, pts):
+        """Smooth path through evenly spaced pts that never bulges past them (a monotone cubic)."""
+        t = (pts[1][0] - pts[0][0]) / 3
+        s = [(b[1] - a[1]) / (3 * t) for a, b in zip(pts, pts[1:])]  # slope of each step
+        # slope at each point: flat at peaks and dips, never steeper than its neighbours allow
+        m = [s[0]] + [(math.copysign(1, a) + math.copysign(1, b)) * min(abs(a), abs(b), abs(a + b) / 4)
+                      for a, b in zip(s, s[1:])] + [s[-1]]
+        cr.move_to(*pts[0])
+        for i, ((x0, y0), (x1, y1)) in enumerate(zip(pts, pts[1:])):
+            cr.curve_to(x0 + t, y0 + m[i] * t, x1 - t, y1 - m[i + 1] * t, x1, y1)
 
 
 def stat_card(title, icon):
     """A rounded card with a title, a big value, a progress bar and a subtitle."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     box.add_css_class("card")
+    box.add_css_class("glass")
     box.add_css_class("stat-card")
     head = Gtk.Box(spacing=8)
     img = Gtk.Image.new_from_icon_name(icon)
@@ -512,12 +545,84 @@ def stat_card(title, icon):
 
 
 CSS = b"""
-.stat-card { padding: 16px; }
-.big-section { padding: 16px; }
-levelbar.continuous block.low  { background-color: #3584e4; }
-levelbar.continuous block.high { background-color: #e5a50a; }
-levelbar.continuous block.full { background-color: #e01b24; }
+.stat-card { padding: 18px; }
+.big-section { padding: 18px; }
 .core-label { font-size: 0.8em; }
+
+/* Glass: GTK has no backdrop blur, so the window gets a soft colourful backdrop and the cards are
+   frosted panes on top of it. The window carries .pulse, plus .dark while the system is dark. */
+window.pulse {
+  background-color: #eceefb;
+  background-image:
+    radial-gradient(100% 100% at 0% 0%, rgba(255, 138, 190, 0.55), rgba(255, 138, 190, 0)),
+    radial-gradient(100% 100% at 100% 0%, rgba(92, 172, 255, 0.55), rgba(92, 172, 255, 0)),
+    radial-gradient(100% 100% at 0% 100%, rgba(150, 118, 255, 0.45), rgba(150, 118, 255, 0)),
+    radial-gradient(100% 100% at 100% 100%, rgba(64, 210, 188, 0.40), rgba(64, 210, 188, 0)),
+    radial-gradient(closest-side, rgba(255, 186, 140, 0.32), rgba(255, 186, 140, 0)),
+    linear-gradient(160deg, #f5f1ff, #e7f0ff);
+  /* each glow paints only its own box: far fewer pixels to redraw when there is no GPU */
+  background-size: 70% 60%, 65% 60%, 60% 55%, 70% 60%, 90% 70%, 100% 100%;
+  background-position: left top, right top, left bottom, right bottom, 50% 45%, center;
+  background-repeat: no-repeat;
+}
+window.pulse.dark {
+  background-color: #0e1022;
+  background-image:
+    radial-gradient(100% 100% at 0% 0%, rgba(124, 84, 255, 0.45), rgba(124, 84, 255, 0)),
+    radial-gradient(100% 100% at 100% 0%, rgba(0, 144, 255, 0.32), rgba(0, 144, 255, 0)),
+    radial-gradient(100% 100% at 0% 100%, rgba(255, 64, 156, 0.26), rgba(255, 64, 156, 0)),
+    radial-gradient(100% 100% at 100% 100%, rgba(0, 196, 168, 0.24), rgba(0, 196, 168, 0)),
+    radial-gradient(closest-side, rgba(104, 80, 255, 0.18), rgba(104, 80, 255, 0)),
+    linear-gradient(160deg, #15162f, #0a0f1f);
+}
+
+.pulse .glass, .pulse .glass-list list.boxed-list {
+  background-color: rgba(255, 255, 255, 0.42);
+  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.40), rgba(255, 255, 255, 0.02));
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  border-radius: 20px;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.95), 0 12px 32px -10px rgba(52, 40, 130, 0.25),
+              0 1px 3px rgba(52, 40, 130, 0.08);
+}
+.pulse.dark .glass, .pulse.dark .glass-list list.boxed-list {
+  background-color: rgba(255, 255, 255, 0.06);
+  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.01));
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.10), 0 12px 32px -10px rgba(0, 0, 0, 0.60),
+              0 1px 3px rgba(0, 0, 0, 0.25);
+}
+.pulse .glass-list list.boxed-list > row { border-bottom-color: rgba(52, 40, 130, 0.08); }
+.pulse.dark .glass-list list.boxed-list > row { border-bottom-color: rgba(255, 255, 255, 0.07); }
+
+/* dimmed text stays readable on the glass */
+.pulse .dim-label, .pulse .dimmed, .pulse row label.subtitle { opacity: 0.75; }
+
+/* level bars: a rounded see-through trough, and a fill that glows from cool to hot */
+.pulse levelbar block { min-height: 8px; border-radius: 99px; }
+.pulse flowboxchild levelbar block { min-height: 6px; }
+.pulse levelbar block.empty {
+  background-color: rgba(52, 40, 130, 0.09);
+  box-shadow: inset 0 1px 2px rgba(52, 40, 130, 0.10);
+}
+.pulse.dark levelbar block.empty {
+  background-color: rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.30);
+}
+.pulse levelbar block.low {
+  background-color: #4c7dff;
+  background-image: linear-gradient(to right, #5b6cff, #33c4f2);
+  box-shadow: 0 0 6px rgba(70, 140, 255, 0.45);
+}
+.pulse levelbar block.high {
+  background-color: #f99b2c;
+  background-image: linear-gradient(to right, #f7c33b, #fb7c34);
+  box-shadow: 0 0 6px rgba(251, 140, 52, 0.45);
+}
+.pulse levelbar block.full {
+  background-color: #f0364f;
+  background-image: linear-gradient(to right, #ff6a6a, #e8235a);
+  box-shadow: 0 0 6px rgba(240, 54, 90, 0.50);
+}
 """
 
 
@@ -526,6 +631,11 @@ class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Pulse")
         self.set_default_size(820, 720)
+        self.add_css_class("pulse")
+        # the glass colours follow the system's light or dark style, also when it changes later
+        style = Adw.StyleManager.get_default()
+        style.connect("notify::dark", self._on_dark)
+        self._on_dark(style)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -573,6 +683,7 @@ class PulseWindow(Adw.ApplicationWindow):
         # --- CPU history graph + per-core bars
         graph_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         graph_box.add_css_class("card")
+        graph_box.add_css_class("glass")
         graph_box.add_css_class("big-section")
         gtitle = Gtk.Label(label="CPU usage — last 60 seconds", xalign=0)
         gtitle.add_css_class("heading")
@@ -587,6 +698,7 @@ class PulseWindow(Adw.ApplicationWindow):
 
         # --- small facts row: network / temperature / battery
         facts = Adw.PreferencesGroup(title="Right now")
+        facts.add_css_class("glass-list")
         self.net_row = Adw.ActionRow(title="Network", subtitle="—")
         self.net_row.add_prefix(Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
         self.temp_row = Adw.ActionRow(title="CPU temperature", subtitle="—")
@@ -603,6 +715,7 @@ class PulseWindow(Adw.ApplicationWindow):
         # --- top processes
         self.proc_group = Adw.PreferencesGroup(title="Busiest apps",
                                                description="Sorted by processor use")
+        self.proc_group.add_css_class("glass-list")
         self.proc_rows = []
         for _ in range(8):
             row = Adw.ActionRow(title="—")
@@ -641,6 +754,12 @@ class PulseWindow(Adw.ApplicationWindow):
         GLib.timeout_add(REFRESH_MS, self._tick)
 
     # ------------------------------------------------------------ updates
+    def _on_dark(self, style, *_):
+        if style.get_dark():
+            self.add_css_class("dark")
+        else:
+            self.remove_css_class("dark")
+
     def _on_pause(self, btn):
         self.paused = btn.get_active()
         btn.set_icon_name("media-playback-start-symbolic" if self.paused
