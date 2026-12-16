@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Pulse - a lightweight live system monitor for Linux (GTK4 + libadwaita).
+"""Pulse - a lightweight live system monitor for Linux and macOS (GTK4 + libadwaita).
 
-Reads everything straight from /proc and /sys, so it needs no extra packages.
+On Linux it reads everything straight from /proc and /sys; on macOS it asks the kernel through
+ctypes. Either way it needs no extra packages.
 """
 import os
+import sys
 import time
+import ctypes
 import shutil
 import socket
+import struct
+import platform
+import subprocess
 
 import gi
 
@@ -17,6 +23,7 @@ from gi.repository import Gtk, Adw, GLib, Gdk  # noqa: E402
 APP_ID = "io.github.pulse.Monitor"
 REFRESH_MS = 1000
 HISTORY = 60  # seconds of CPU history in the graph
+IS_MAC = sys.platform == "darwin"
 
 
 # ---------------------------------------------------------------- data readers
@@ -110,7 +117,10 @@ def read_battery():
 
 def read_uptime():
     with open("/proc/uptime") as f:
-        secs = int(float(f.read().split()[0]))
+        return format_uptime(int(float(f.read().split()[0])))
+
+
+def format_uptime(secs):
     d, rem = divmod(secs, 86400)
     h, rem = divmod(rem, 3600)
     m = rem // 60
@@ -143,6 +153,9 @@ def read_cpu_model():
     return "CPU"
 
 
+DISK_PATH, DISK_TITLE = "/", "Disk (/)"
+
+
 PAGE = os.sysconf("SC_PAGE_SIZE")
 CLK = os.sysconf("SC_CLK_TCK")
 
@@ -166,6 +179,255 @@ def read_processes():
         except (OSError, ValueError, IndexError):
             continue
     return procs
+
+
+# ---------------------------------------------------------------- macOS readers
+# The same readings as above, asked from the kernel through ctypes. The structs copy the macOS SDK
+# headers named next to them.
+CPU_STATE_MAX = 4  # <mach/machine.h>: user, system, idle, nice
+PROCESSOR_CPU_LOAD_INFO = 2  # <mach/processor_info.h>
+HOST_VM_INFO64 = 4  # <mach/host_info.h>
+CTL_NET, PF_ROUTE, NET_RT_IFLIST2 = 4, 17, 6  # <sys/sysctl.h>, <sys/socket.h>
+RTM_IFINFO2 = 0x12  # <net/route.h>
+IFF_LOOPBACK = 0x8  # <net/if.h>
+PROC_PIDTASKINFO = 4  # <sys/proc_info.h>
+MAC_DATA_VOLUME = "/System/Volumes/Data"
+U8, U32, I32, U64 = ctypes.c_uint8, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64
+
+
+class VMStatistics64(ctypes.Structure):  # struct vm_statistics64, <mach/vm_statistics.h>
+    _fields_ = [("free_count", U32), ("active_count", U32), ("inactive_count", U32), ("wire_count", U32),
+                ("zero_fill_count", U64), ("reactivations", U64), ("pageins", U64), ("pageouts", U64),
+                ("faults", U64), ("cow_faults", U64), ("lookups", U64), ("hits", U64), ("purges", U64),
+                ("purgeable_count", U32), ("speculative_count", U32),
+                ("decompressions", U64), ("compressions", U64), ("swapins", U64), ("swapouts", U64),
+                ("compressor_page_count", U32), ("throttled_count", U32),
+                ("external_page_count", U32), ("internal_page_count", U32),
+                ("total_uncompressed_pages_in_compressor", U64), ("swapped_count", U64)]
+
+
+class XswUsage(ctypes.Structure):  # struct xsw_usage, <sys/sysctl.h>
+    _fields_ = [("xsu_total", U64), ("xsu_avail", U64), ("xsu_used", U64),
+                ("xsu_pagesize", U32), ("xsu_encrypted", ctypes.c_int)]
+
+
+class IfData64(ctypes.Structure):  # struct if_data64, <net/if_var.h>
+    # declared under #pragma pack(4), but every field already sits on its natural boundary
+    _fields_ = [("ifi_type", U8), ("ifi_typelen", U8), ("ifi_physical", U8), ("ifi_addrlen", U8),
+                ("ifi_hdrlen", U8), ("ifi_recvquota", U8), ("ifi_xmitquota", U8), ("ifi_unused1", U8),
+                ("ifi_mtu", U32), ("ifi_metric", U32), ("ifi_baudrate", U64),
+                ("ifi_ipackets", U64), ("ifi_ierrors", U64), ("ifi_opackets", U64), ("ifi_oerrors", U64),
+                ("ifi_collisions", U64), ("ifi_ibytes", U64), ("ifi_obytes", U64),
+                ("ifi_imcasts", U64), ("ifi_omcasts", U64), ("ifi_iqdrops", U64), ("ifi_noproto", U64),
+                ("ifi_recvtiming", U32), ("ifi_xmittiming", U32),
+                ("ifi_lastchange", I32 * 2)]  # struct timeval32
+
+
+class IfMsgHdr2(ctypes.Structure):  # struct if_msghdr2, <net/if.h>
+    _fields_ = [("ifm_msglen", ctypes.c_ushort), ("ifm_version", U8), ("ifm_type", U8),
+                ("ifm_addrs", ctypes.c_int), ("ifm_flags", ctypes.c_int), ("ifm_index", ctypes.c_ushort),
+                ("ifm_snd_len", ctypes.c_int), ("ifm_snd_maxlen", ctypes.c_int),
+                ("ifm_snd_drops", ctypes.c_int), ("ifm_timer", ctypes.c_int), ("ifm_data", IfData64)]
+
+
+class ProcTaskInfo(ctypes.Structure):  # struct proc_taskinfo, <sys/proc_info.h>
+    _fields_ = [("pti_virtual_size", U64), ("pti_resident_size", U64),
+                ("pti_total_user", U64), ("pti_total_system", U64),
+                ("pti_threads_user", U64), ("pti_threads_system", U64),
+                ("pti_policy", I32), ("pti_faults", I32), ("pti_pageins", I32), ("pti_cow_faults", I32),
+                ("pti_messages_sent", I32), ("pti_messages_received", I32),
+                ("pti_syscalls_mach", I32), ("pti_syscalls_unix", I32), ("pti_csw", I32),
+                ("pti_threadnum", I32), ("pti_numrunning", I32), ("pti_priority", I32)]
+
+
+class MachTimebaseInfo(ctypes.Structure):  # struct mach_timebase_info, <mach/mach_time.h>
+    _fields_ = [("numer", U32), ("denom", U32)]
+
+
+class Timeval(ctypes.Structure):  # struct timeval, <sys/_types/_timeval.h>
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", I32)]
+
+
+def mac_sysctl(name, buf):
+    """Fill the ctypes object buf with the sysctl value called name, and return it."""
+    size = ctypes.c_size_t(ctypes.sizeof(buf))
+    if _libc.sysctlbyname(name.encode(), ctypes.byref(buf), ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), f"sysctl {name} failed")
+    return buf
+
+
+def mac_read_cpu_times():
+    """Return list of (idle, total) for overall CPU then each core."""
+    ncpu, count = ctypes.c_uint(), ctypes.c_uint()
+    ticks = ctypes.POINTER(ctypes.c_uint)()
+    if _libc.host_processor_info(_HOST, PROCESSOR_CPU_LOAD_INFO, ctypes.byref(ncpu),
+                                 ctypes.byref(ticks), ctypes.byref(count)):
+        raise OSError("host_processor_info failed")
+    try:
+        cores = []
+        for i in range(ncpu.value):
+            user, system, idle, nice = ticks[i * CPU_STATE_MAX:(i + 1) * CPU_STATE_MAX]
+            cores.append((idle, user + system + idle + nice))
+    finally:
+        # the kernel maps a new array into our memory on every call: hand it back
+        _libc.vm_deallocate(_TASK, ctypes.cast(ticks, ctypes.c_void_p).value,
+                            count.value * ctypes.sizeof(ctypes.c_int))
+    return [(sum(c[0] for c in cores), sum(c[1] for c in cores))] + cores
+
+
+def mac_read_meminfo():
+    """Memory and swap in bytes, under the /proc/meminfo names that _update uses."""
+    vm = VMStatistics64()
+    count = ctypes.c_uint(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int))  # HOST_VM_INFO64_COUNT
+    if _libc.host_statistics64(_HOST, HOST_VM_INFO64, ctypes.byref(vm), ctypes.byref(count)):
+        raise OSError("host_statistics64 failed")
+    total = mac_sysctl("hw.memsize", ctypes.c_uint64()).value
+    # Activity Monitor's "Memory Used": app memory (anonymous minus purgeable) + wired + compressed
+    used = (vm.internal_page_count - vm.purgeable_count + vm.wire_count
+            + vm.compressor_page_count) * _VM_PAGE
+    swap = mac_sysctl("vm.swapusage", XswUsage())
+    return {"MemTotal": total, "MemAvailable": max(total - used, 0),
+            "SwapTotal": swap.xsu_total, "SwapFree": swap.xsu_avail}
+
+
+def mac_read_net_bytes():
+    mib = (ctypes.c_int * 6)(CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0)
+    size = ctypes.c_size_t()
+    if _libc.sysctl(mib, 6, None, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), "sysctl NET_RT_IFLIST2 failed")
+    buf = ctypes.create_string_buffer(size.value + 4096)  # room for an interface added meanwhile
+    size.value = len(buf)
+    if _libc.sysctl(mib, 6, buf, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), "sysctl NET_RT_IFLIST2 failed")
+    # one RTM_IFINFO2 message per interface, carrying 64-bit counters, each followed by its addresses.
+    # macOS rounds these counters down to whole KB for apps like Pulse (only netstat & co. see exact ones).
+    rx = tx = off = 0
+    while off < size.value:
+        msglen, _version, kind = struct.unpack_from("HBB", buf, off)
+        if msglen == 0:
+            break
+        if kind == RTM_IFINFO2:
+            ifm = IfMsgHdr2.from_buffer(buf, off)
+            if not ifm.ifm_flags & IFF_LOOPBACK:
+                rx += ifm.ifm_data.ifi_ibytes
+                tx += ifm.ifm_data.ifi_obytes
+        off += msglen
+    return rx, tx
+
+
+def mac_read_cpu_temp():
+    """Apple Silicon has no public temperature API, so there is no reading."""
+    return None
+
+
+_battery_cache = [None, None]  # [when read, result]: pmset is a whole program, so ask every 30 s
+
+
+def mac_read_battery():
+    now = time.monotonic()
+    if _battery_cache[0] is None or now - _battery_cache[0] >= 30:
+        _battery_cache[:] = [now, mac_pmset_battery()]
+    return _battery_cache[1]
+
+
+def mac_pmset_battery():
+    """(percent, status) from pmset, or None without a battery."""
+    try:
+        out = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # e.g. " -InternalBattery-0 (id=1234)	85%; discharging; 4:12 remaining present: true"
+    for line in out.splitlines():
+        if "InternalBattery" not in line or "%;" not in line:
+            continue
+        pct, state = line.split("%;", 1)
+        try:
+            cap = int(pct.split()[-1])
+        except (ValueError, IndexError):
+            continue
+        state = state.lower()
+        for key, status in (("discharging", "Discharging"), ("not charging", "Not charging"),
+                            ("charged", "Full"), ("charg", "Charging"), ("ac attached", "Not charging")):
+            if key in state:
+                return cap, status
+        return cap, "Unknown"
+    return None
+
+
+def mac_read_uptime():
+    boot = mac_sysctl("kern.boottime", Timeval())
+    return format_uptime(int(time.time() - boot.tv_sec - boot.tv_usec / 1e6))
+
+
+def mac_read_os_name():
+    version = platform.mac_ver()[0]
+    return f"macOS {version}" if version else "macOS"
+
+
+def mac_read_cpu_model():
+    try:
+        return mac_sysctl("machdep.cpu.brand_string", ctypes.create_string_buffer(256)).value.decode()
+    except OSError:
+        return "CPU"
+
+
+def mac_read_processes():
+    """Return dict pid -> (name, cpu_ticks, rss_bytes)."""
+    n = _libc.proc_listallpids(None, 0)
+    pids = (ctypes.c_int * (n + 100))()  # room for processes started meanwhile
+    n = _libc.proc_listallpids(pids, ctypes.sizeof(pids))
+    info, size = ProcTaskInfo(), ctypes.sizeof(ProcTaskInfo)
+    name = ctypes.create_string_buffer(64)
+    procs = {}
+    for pid in pids[:max(n, 0)]:
+        # other users' processes (root's daemons, for one) refuse this without admin rights: skip them
+        if _libc.proc_pidinfo(pid, PROC_PIDTASKINFO, 0, ctypes.byref(info), size) != size:
+            continue
+        if _libc.proc_name(pid, name, ctypes.sizeof(name)) <= 0:
+            continue
+        # CPU times come in mach absolute time units: to nanoseconds, then to Linux-style clock ticks
+        ns = (info.pti_total_user + info.pti_total_system) * _TIMEBASE.numer // _TIMEBASE.denom
+        procs[pid] = (name.value.decode(errors="replace"), ns * CLK // 1_000_000_000,
+                      info.pti_resident_size)
+    return procs
+
+
+if IS_MAC:
+    _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    _UINT_P = ctypes.POINTER(ctypes.c_uint)
+    _SIZE_P = ctypes.POINTER(ctypes.c_size_t)
+    _libc.mach_host_self.restype = ctypes.c_uint
+    _libc.host_processor_info.argtypes = [ctypes.c_uint, ctypes.c_int, _UINT_P,
+                                          ctypes.POINTER(_UINT_P), _UINT_P]
+    _libc.host_statistics64.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, _UINT_P]
+    _libc.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
+    _libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, _SIZE_P,
+                             ctypes.c_void_p, ctypes.c_size_t]
+    _libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, _SIZE_P, ctypes.c_void_p,
+                                   ctypes.c_size_t]
+    _libc.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
+                                   ctypes.c_int]
+    _libc.proc_name.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _libc.mach_timebase_info.argtypes = [ctypes.POINTER(MachTimebaseInfo)]
+    _HOST = _libc.mach_host_self()  # asked once: each call takes another reference on the port
+    _TASK = ctypes.c_uint.in_dll(_libc, "mach_task_self_").value
+    _VM_PAGE = ctypes.c_size_t.in_dll(_libc, "vm_kernel_page_size").value  # 16 KB on Apple Silicon
+    _TIMEBASE = MachTimebaseInfo()
+    _libc.mach_timebase_info(ctypes.byref(_TIMEBASE))
+
+    read_cpu_times = mac_read_cpu_times
+    read_meminfo = mac_read_meminfo
+    read_net_bytes = mac_read_net_bytes
+    read_cpu_temp = mac_read_cpu_temp
+    read_battery = mac_read_battery
+    read_uptime = mac_read_uptime
+    read_os_name = mac_read_os_name
+    read_cpu_model = mac_read_cpu_model
+    read_processes = mac_read_processes
+    if os.path.isdir(MAC_DATA_VOLUME):  # "/" is the small read-only system volume
+        DISK_PATH, DISK_TITLE = MAC_DATA_VOLUME, "Disk"
 
 
 def human_bytes(n, per_sec=False):
@@ -300,7 +562,7 @@ class PulseWindow(Adw.ApplicationWindow):
         grid = Gtk.Grid(column_spacing=14, row_spacing=14, column_homogeneous=True)
         (c1, self.cpu_val, self.cpu_bar, self.cpu_sub) = stat_card("Processor", "computer-symbolic")
         (c2, self.mem_val, self.mem_bar, self.mem_sub) = stat_card("Memory", "media-flash-symbolic")
-        (c3, self.disk_val, self.disk_bar, self.disk_sub) = stat_card("Disk (/)", "drive-harddisk-symbolic")
+        (c3, self.disk_val, self.disk_bar, self.disk_sub) = stat_card(DISK_TITLE, "drive-harddisk-symbolic")
         (c4, self.swap_val, self.swap_bar, self.swap_sub) = stat_card("Swap", "view-refresh-symbolic")
         grid.attach(c1, 0, 0, 1, 1)
         grid.attach(c2, 1, 0, 1, 1)
@@ -439,7 +701,7 @@ class PulseWindow(Adw.ApplicationWindow):
             self.swap_sub.set_label("No swap configured")
 
         # Disk
-        du = shutil.disk_usage("/")
+        du = shutil.disk_usage(DISK_PATH)
         self.disk_val.set_label(f"{du.used / du.total * 100:.0f}%")
         self.disk_bar.set_value(du.used / du.total)
         self.disk_sub.set_label(f"{human_bytes(du.free)} free of {human_bytes(du.total)}")
@@ -518,5 +780,4 @@ class PulseApp(Adw.Application):
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(PulseApp().run(sys.argv))
