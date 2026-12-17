@@ -1,84 +1,111 @@
-<h1>
+<h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="icons/logo-dark.svg">
-    <img src="icons/logo.svg" alt="Pulse" height="96">
+    <img src="icons/logo.svg" alt="Pulse" height="104">
   </picture>
 </h1>
 
-A lightweight live system monitor for Linux and macOS, built with GTK4 and libadwaita.
+<p align="center">A lightweight live system monitor for Linux and macOS, built with GTK 4 and libadwaita.</p>
 
-Pulse shows:
-- CPU usage, with a 60-second history graph
-- Memory use
-- Disk space used and free
-- Swap use
-- Network download and upload speed
-- CPU temperature
-- Battery, uptime, and system info
-- Running processes
+<p align="center">
+  <img src="docs/macos-dark.png" alt="Pulse on macOS in dark mode" width="49%">
+  <img src="docs/macos-light.png" alt="Pulse on macOS in light mode" width="49%">
+</p>
 
-On Linux it reads everything directly from `/proc` and `/sys`. On macOS it asks the kernel through
-Python's built-in `ctypes`. Either way it needs no extra Python packages.
+## Install
 
-## Install on Linux
+One command, on Linux and macOS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh | bash
 ```
 
-This installs GTK 4, libadwaita and PyGObject with your package manager if they're missing (it asks
-first), then adds a `pulse` command and Pulse to your app menu. It works on Ubuntu 24.04, Debian 13,
-Fedora 39, Arch, openSUSE Tumbleweed, or newer. Add options after `bash -s --`:
+Then open Pulse from your app menu on Linux, or from Launchpad or Spotlight on macOS.
 
-- `--system` installs for every user of the computer
-- `--uninstall` removes Pulse again
-- `--help` lists the rest
+If GTK 4, libadwaita or PyGObject is missing, the installer asks, then installs it with your package
+manager. On macOS that is [Homebrew](https://brew.sh), which you need to have first.
 
-Or run it from a copy of this repository, as described below.
+| To | Run |
+| --- | --- |
+| Update Pulse | the same command again |
+| Remove Pulse | `curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh \| bash -s -- --uninstall` |
+| Install for every user (Linux) | `curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh \| bash -s -- --system` |
+| See every option | `curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh \| bash -s -- --help` |
 
-## Requirements
+### Where it works
 
-- Python 3
-- GTK 4, libadwaita, and PyGObject (included by default on most GNOME desktops; for macOS see below)
+| System | Version |
+| --- | --- |
+| Ubuntu | 24.04 or newer |
+| Debian | 13 or newer |
+| Fedora | 40 or newer |
+| Arch Linux | current |
+| openSUSE | Tumbleweed |
+| macOS | with Homebrew |
 
-## Run
+Other Linux distributions work too if they have libadwaita 1.5 or newer: install the packages below
+yourself, then run the installer with `--no-deps`.
+
+### From source
+
+Install what Pulse needs:
+
+| System | Command |
+| --- | --- |
+| Ubuntu, Debian | `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1` |
+| Fedora | `sudo dnf install python3-gobject python3-cairo gtk4 libadwaita` |
+| Arch | `sudo pacman -S python-gobject python-cairo gtk4 libadwaita` |
+| openSUSE | `sudo zypper install python3-gobject python3-gobject-Gdk python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1` |
+| macOS | `brew install gtk4 libadwaita pygobject3 adwaita-icon-theme` |
+
+Then get Pulse and run it:
 
 ```bash
+git clone https://github.com/Iamshaibaz/pulse.git
+cd pulse
 python3 pulse.py
 ```
 
-## Add to your app menu
+On macOS, use Homebrew's Python, which is the one PyGObject is installed for:
+`"$(brew --prefix)/bin/python3" pulse.py`
+
+To add that copy to your app menu, or to `~/Applications` on macOS:
 
 ```bash
-./install.sh     # adds Pulse to your app menu (no admin password needed)
+./install.sh     # no admin password needed
 ./uninstall.sh   # removes it
 ```
 
-## macOS
+## What it shows
 
-Install GTK 4, libadwaita and PyGObject with [Homebrew](https://brew.sh):
+<img src="docs/linux.png" alt="Pulse on Linux, showing every section" width="46%" align="right">
 
-```bash
-brew install gtk4 libadwaita pygobject3 adwaita-icon-theme
-```
+- **Processor**: total use, each core, and a graph of the last 60 seconds
+- **Memory** and **swap**: used and total
+- **Disk**: used and free
+- **Network**: download and upload speed
+- **CPU temperature**
+- **Battery**, on laptops
+- **Busiest apps**, sorted by processor use
+- **System**: name, version and uptime
 
-Then run Pulse with Homebrew's Python, which is the one PyGObject was installed for
-(`/usr/local/bin/python3` on Intel Macs):
+It updates once a second, and you can pause it. It follows your system's light or dark mode.
 
-```bash
-/opt/homebrew/bin/python3 pulse.py
-```
+On Linux it reads everything directly from `/proc` and `/sys`. On macOS it asks the kernel through
+Python's built-in `ctypes`.
 
-`./install.sh` puts a Pulse app in `~/Applications`, so you can open it from Launchpad or Spotlight;
-`./uninstall.sh` removes it. The Disk card measures the Data volume, where your apps and files live.
+<br clear="right">
 
-What macOS can't show:
+## What macOS can't show
+
 - **CPU temperature.** Apple Silicon has no public API for it, so that row says "Not available on this machine".
 - **Other users' processes**, such as the system services that run as root. Without admin rights macOS
   only lets an app look at its own user's processes, so "Busiest apps" lists yours.
 - **Network speeds below 1 KB/s.** macOS rounds the byte counts it gives ordinary apps to whole KB, so
   speeds move in steps of about 1 KB/s.
 
+The Disk card measures the Data volume, where your apps and files live.
+
 ## License
 
-MIT
+[MIT](LICENSE)
