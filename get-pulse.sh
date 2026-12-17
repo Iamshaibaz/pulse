@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Installs Pulse on Linux in one step: GTK 4, libadwaita and PyGObject from your distribution
-# (Ubuntu/Debian, Fedora, Arch, openSUSE), then Pulse itself, with a "pulse" command and an app menu entry.
+# Installs Pulse on Linux or macOS in one step: GTK 4, libadwaita and PyGObject from your distribution
+# (Ubuntu/Debian, Fedora, Arch, openSUSE) or from Homebrew on macOS, then Pulse itself, in your app menu.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh | bash
 #
-# Options: run it with --help. On macOS, use Homebrew instead: brew install Iamshaibaz/pulse/pulse
+# Options: run it with --help.
 set -euo pipefail
 
 REPO="${PULSE_REPO:-Iamshaibaz/pulse}"
 APP_ID="io.github.pulse.Monitor"
-MIN_ADW_MINOR=4  # libadwaita 1.4 or newer (Pulse uses Adw.ToolbarView)
+MIN_ADW_MINOR=5  # libadwaita 1.5 or newer (Pulse uses Adw.AboutDialog)
 
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n==> %s\n' "$*"; }
@@ -40,12 +40,12 @@ fetch() {  # fetch URL FILE
 
 usage() {
   cat <<EOF
-Installs Pulse on Linux: GTK 4 and libadwaita from your distribution, then Pulse itself.
+Installs Pulse: GTK 4 and libadwaita from your Linux distribution, or from Homebrew on macOS, then Pulse itself.
 
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash
 
 Options (when piping, put them after "bash -s --", e.g. "| bash -s -- --system"):
-  --system      install for every user on this computer, in /usr/local (asks for your password)
+  --system      Linux only: install for every user on this computer, in /usr/local (asks for your password)
   --uninstall   remove Pulse (add --system if it was installed that way)
   --yes         don't ask before installing packages
   --no-deps     don't install packages; only check they are there
@@ -55,6 +55,7 @@ EOF
 
 # ------------------------------------------------------------------ packages
 distro_family() {
+  if [ "$MAC" = true ]; then echo brew; return; fi
   local id="" like=""
   if [ -r /etc/os-release ]; then
     id="$(. /etc/os-release && printf '%s' "${ID:-}")"
@@ -72,7 +73,8 @@ distro_family() {
 install_packages() {
   local family; family="$(distro_family)"
   local pretty="your system"
-  [ -r /etc/os-release ] && pretty="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$pretty}")"
+  if [ "$MAC" = true ]; then pretty=macOS
+  elif [ -r /etc/os-release ]; then pretty="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$pretty}")"; fi
   case "$family" in
     debian)
       PKGS="python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 adwaita-icon-theme librsvg2-common" ;;
@@ -82,6 +84,8 @@ install_packages() {
       PKGS="python python-gobject python-cairo gtk4 libadwaita adwaita-icon-theme librsvg" ;;
     suse)
       PKGS="python3 python3-gobject python3-gobject-Gdk python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 adwaita-icon-theme librsvg" ;;
+    brew)
+      PKGS="gtk4 libadwaita pygobject3 adwaita-icon-theme" ;;
     *)
       say "I don't know how to install packages on $pretty."
       say "Install these with your package manager, then run this again with --no-deps:"
@@ -90,7 +94,7 @@ install_packages() {
   esac
   step "Installing GTK 4, libadwaita and PyGObject on $pretty"
   say "Packages: $PKGS"
-  confirm "Install them now? This uses your package manager and may ask for your password." \
+  confirm "Install them now? This uses $( [ "$MAC" = true ] && echo Homebrew || echo "your package manager and may ask for your password")." \
     || die "stopped. Install the packages yourself, then run this again with --no-deps."
   # shellcheck disable=SC2086  # the package list is meant to split into words
   case "$family" in
@@ -99,6 +103,7 @@ install_packages() {
     fedora) as_root dnf install -y -q $PKGS ;;
     arch)   as_root pacman -S --needed --noconfirm $PKGS \
               || die "pacman couldn't install the packages. If it says a package wasn't found, run 'sudo pacman -Syu' first." ;;
+    brew)   brew install $PKGS </dev/null ;;
     suse)   as_root zypper --non-interactive --quiet install --no-recommends $PKGS ;;
   esac
 }
@@ -106,7 +111,7 @@ install_packages() {
 # A Python that can load GTK 4, libadwaita and cairo (which draws the graph), printed with its GTK and libadwaita versions.
 find_python() {
   local py out
-  for py in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+  for py in "$SYSTEM_PYTHON" "$(command -v python3 2>/dev/null || true)"; do
     [ -n "$py" ] && [ -x "$py" ] || continue
     out="$("$py" - <<'PY' 2>/dev/null
 import gi
@@ -151,8 +156,15 @@ main() {
   done
 
   case "$(uname -s)" in
-    Linux) ;;
-    Darwin) die "this installer is for Linux. On macOS, use Homebrew: brew install Iamshaibaz/pulse/pulse" ;;
+    Linux) MAC=false SYSTEM_PYTHON=/usr/bin/python3 ;;
+    Darwin)
+      MAC=true
+      [ "$SYSTEM" = false ] || die "--system is for Linux. On macOS, each user runs this installer once."
+      if [ "$UNINSTALL" = false ] && ! command -v brew >/dev/null 2>&1; then
+        die "on macOS, Pulse gets GTK from Homebrew. Install Homebrew from https://brew.sh, then run this again."
+      fi
+      # the Python that Homebrew's PyGObject is made for, and the one install.sh puts in Pulse.app
+      SYSTEM_PYTHON="$(brew --prefix 2>/dev/null || true)/bin/python3" ;;
     *) die "Pulse runs on Linux and macOS only." ;;
   esac
 
@@ -167,6 +179,11 @@ main() {
 
   if [ "$UNINSTALL" = true ]; then
     step "Removing Pulse"
+    if [ "$MAC" = true ]; then
+      rm -rf "$SHARE" "$HOME/Applications/Pulse.app"
+      say "Pulse removed. GTK and the rest stay in Homebrew."
+      exit 0
+    fi
     $RUN rm -rf "$SHARE"
     $RUN rm -f "$BIN/pulse" "$DESKTOP" "$ICONS/$APP_ID.svg"
     command -v update-desktop-database >/dev/null 2>&1 && $RUN update-desktop-database "$APPS" 2>/dev/null || true
@@ -185,7 +202,7 @@ main() {
   read -r py gtk_maj gtk_min adw_maj adw_min <<<"$found"
   if [ "$adw_maj" -lt 1 ] || { [ "$adw_maj" -eq 1 ] && [ "$adw_min" -lt "$MIN_ADW_MINOR" ]; }; then
     die "your system has libadwaita $adw_maj.$adw_min, and Pulse needs 1.$MIN_ADW_MINOR or newer.
-It's there in Ubuntu 24.04, Debian 13, Fedora 39, current Arch and openSUSE Tumbleweed, or newer.
+It's there in Ubuntu 24.04, Debian 13, Fedora 40, current Arch and openSUSE Tumbleweed, or newer.
 On an older system you can use Homebrew on Linux instead: brew install Iamshaibaz/pulse/pulse"
   fi
   say "Using $py (GTK $gtk_maj.$gtk_min, libadwaita $adw_maj.$adw_min)"
@@ -203,6 +220,18 @@ On an older system you can use Homebrew on Linux instead: brew install Iamshaiba
   if [ ! -f "$TMP/src/icons/$APP_ID.svg" ] \
      || ! "$py" -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$TMP/src/pulse.py"; then
     die "the download doesn't look right; nothing was installed."
+  fi
+
+  if [ "$MAC" = true ]; then
+    step "Installing Pulse for you"
+    mkdir -p "$SHARE/icons"
+    install -m 644 "$TMP/src/pulse.py" "$SHARE/pulse.py"
+    install -m 644 "$TMP/src/icons/$APP_ID.svg" "$TMP/src/icons/Pulse.icns" "$SHARE/icons/"
+    install -m 755 "$TMP/src/install.sh" "$SHARE/install.sh"
+    "$SHARE/install.sh"  # makes ~/Applications/Pulse.app
+    say "Or start it with: open ~/Applications/Pulse.app"
+    say "To remove it later: curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash -s -- --uninstall"
+    exit 0
   fi
 
   cat >"$TMP/pulse" <<EOF
