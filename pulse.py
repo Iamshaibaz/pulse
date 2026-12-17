@@ -38,7 +38,7 @@ gi.require_version("Gsk", "4.0")
 from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Gsk  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
-VERSION = "1.1.1"  # install.sh reads it from here for the Mac app
+VERSION = "1.2.0"  # install.sh reads it from here for the Mac app
 REFRESH_MS = 1000
 HISTORY = 60  # seconds of CPU history in the graph
 IS_MAC = sys.platform == "darwin"
