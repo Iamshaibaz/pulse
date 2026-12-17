@@ -82,6 +82,10 @@ To add that copy to your app menu, or to `~/Applications` on macOS:
 Pulse has two pages: **Live**, which shows what your computer is doing, and **Specs**, which shows
 what it is made of. Both follow your system's light or dark mode.
 
+<kbd>Ctrl</kbd> <kbd>+</kbd> and <kbd>Ctrl</kbd> <kbd>-</kbd> zoom both pages in and out, as in a web browser,
+and <kbd>Ctrl</kbd> <kbd>0</kbd> goes back to 100%. On a Mac, <kbd>⌘</kbd> works as well. Pulse remembers
+your zoom.
+
 ### Live
 
 <img src="docs/linux.png" alt="Pulse's Live page on Linux, showing every section" width="46%" align="right">
