@@ -127,16 +127,26 @@ PY
   return 1
 }
 
+# The newest release's tag, or main if there are no releases. github.com forwards /releases/latest to it,
+# which only curl reports. wget asks GitHub's API, which allows 60 lookups an hour for a whole network.
 latest_ref() {
-  local json
-  json="$(mktemp)"
-  if fetch "https://api.github.com/repos/$REPO/releases/latest" "$json" 2>/dev/null \
-     && grep -q '"tag_name"' "$json"; then
-    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$json" | head -n 1
+  local found=""
+  if command -v curl >/dev/null 2>&1; then
+    found="$(curl -fsSLI --retry 2 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" || found=""
+    case "$found" in
+      */releases/tag/*) found="${found#*/releases/tag/}" ;;
+      */releases) found=main ;;
+      *) found="" ;;
+    esac
+  elif command -v wget >/dev/null 2>&1; then
+    found="$(wget -q -O - "https://api.github.com/repos/$REPO/releases/latest" \
+      | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)" || true
   else
-    echo main
+    die "neither curl nor wget is installed."
   fi
-  rm -f "$json"
+  [ -n "$found" ] || die "couldn't look up the latest release of $REPO. Check your connection and try again in a while,
+or install the newest code instead with --ref main (… | bash -s -- --ref main)."
+  printf '%s\n' "$found"
 }
 
 # ------------------------------------------------------------------ main
