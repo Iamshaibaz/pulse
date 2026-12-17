@@ -2,6 +2,7 @@
 # Adds Pulse to your app menu (for your user only; no admin password needed).
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
+VERSION="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$DIR/pulse.py")"
 chmod +x "$DIR/pulse.py"
 
 if [ "$(uname)" = "Darwin" ]; then
@@ -26,7 +27,7 @@ if [ "$(uname)" = "Darwin" ]; then
   <key>CFBundleExecutable</key><string>Pulse</string>
   <key>CFBundleIconFile</key><string>Pulse</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
 </dict>
 </plist>
 PLIST
