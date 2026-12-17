@@ -1,4 +1,9 @@
-# Pulse
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="icons/logo-dark.svg">
+    <img src="icons/logo.svg" alt="Pulse" height="96">
+  </picture>
+</h1>
 
 A lightweight live system monitor for Linux and macOS, built with GTK4 and libadwaita.
 
@@ -14,6 +19,22 @@ Pulse shows:
 
 On Linux it reads everything directly from `/proc` and `/sys`. On macOS it asks the kernel through
 Python's built-in `ctypes`. Either way it needs no extra Python packages.
+
+## Install on Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh | bash
+```
+
+This installs GTK 4, libadwaita and PyGObject with your package manager if they're missing (it asks
+first), then adds a `pulse` command and Pulse to your app menu. It works on Ubuntu 24.04, Debian 13,
+Fedora 39, Arch, openSUSE Tumbleweed, or newer. Add options after `bash -s --`:
+
+- `--system` installs for every user of the computer
+- `--uninstall` removes Pulse again
+- `--help` lists the rest
+
+Or run it from a copy of this repository, as described below.
 
 ## Requirements
 
