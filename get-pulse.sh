@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Installs Pulse on Linux in one step: GTK 4, libadwaita and PyGObject from your distribution
+# (Ubuntu/Debian, Fedora, Arch, openSUSE), then Pulse itself, with a "pulse" command and an app menu entry.
+#
+#   curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh | bash
+#
+# Options: run it with --help. On macOS, use Homebrew instead: brew install Iamshaibaz/pulse/pulse
+set -euo pipefail
+
+REPO="${PULSE_REPO:-Iamshaibaz/pulse}"
+APP_ID="io.github.pulse.Monitor"
+MIN_ADW_MINOR=4  # libadwaita 1.4 or newer (Pulse uses Adw.ToolbarView)
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"
+  elif command -v sudo >/dev/null 2>&1; then sudo "$@"
+  else die "this step needs administrator rights, and sudo isn't available. Run it as root."; fi
+}
+
+# Ask a yes/no question on the terminal, even when this script is piped into bash.
+confirm() {
+  [ "$YES" = true ] && return 0
+  if ! { : </dev/tty; } 2>/dev/null; then
+    die "no terminal to ask on. Run again with --yes (… | bash -s -- --yes) to go ahead without asking."
+  fi
+  local answer
+  read -r -p "$1 [Y/n] " answer </dev/tty
+  case "$answer" in [nN]*) return 1 ;; *) return 0 ;; esac
+}
+
+fetch() {  # fetch URL FILE
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+  else die "neither curl nor wget is installed."; fi
+}
+
+usage() {
+  cat <<EOF
+Installs Pulse on Linux: GTK 4 and libadwaita from your distribution, then Pulse itself.
+
+  curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash
+
+Options (when piping, put them after "bash -s --", e.g. "| bash -s -- --system"):
+  --system      install for every user on this computer, in /usr/local (asks for your password)
+  --uninstall   remove Pulse (add --system if it was installed that way)
+  --yes         don't ask before installing packages
+  --no-deps     don't install packages; only check they are there
+  --ref NAME    install this tag, branch or commit instead of the latest release
+EOF
+}
+
+# ------------------------------------------------------------------ packages
+distro_family() {
+  local id="" like=""
+  if [ -r /etc/os-release ]; then
+    id="$(. /etc/os-release && printf '%s' "${ID:-}")"
+    like="$(. /etc/os-release && printf '%s' "${ID_LIKE:-}")"
+  fi
+  case " $id $like " in
+    *" debian "*|*" ubuntu "*) echo debian ;;
+    *" fedora "*|*" rhel "*|*" centos "*) echo fedora ;;
+    *" arch "*|*" archlinux "*) echo arch ;;
+    *" suse "*|*" opensuse "*|*" opensuse-tumbleweed "*|*" sles "*) echo suse ;;
+    *) echo unknown ;;
+  esac
+}
+
+install_packages() {
+  local family; family="$(distro_family)"
+  local pretty="your system"
+  [ -r /etc/os-release ] && pretty="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$pretty}")"
+  case "$family" in
+    debian)
+      PKGS="python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 adwaita-icon-theme librsvg2-common" ;;
+    fedora)
+      PKGS="python3 python3-gobject python3-cairo gtk4 libadwaita adwaita-icon-theme librsvg2" ;;
+    arch)
+      PKGS="python python-gobject python-cairo gtk4 libadwaita adwaita-icon-theme librsvg" ;;
+    suse)
+      PKGS="python3 python3-gobject python3-gobject-Gdk python3-gobject-cairo typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1 adwaita-icon-theme librsvg" ;;
+    *)
+      say "I don't know how to install packages on $pretty."
+      say "Install these with your package manager, then run this again with --no-deps:"
+      say "  Python 3, PyGObject with cairo support, GTK 4, libadwaita (1.$MIN_ADW_MINOR or newer), adwaita-icon-theme"
+      exit 1 ;;
+  esac
+  step "Installing GTK 4, libadwaita and PyGObject on $pretty"
+  say "Packages: $PKGS"
+  confirm "Install them now? This uses your package manager and may ask for your password." \
+    || die "stopped. Install the packages yourself, then run this again with --no-deps."
+  # shellcheck disable=SC2086  # the package list is meant to split into words
+  case "$family" in
+    debian) as_root env DEBIAN_FRONTEND=noninteractive apt-get update -q
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PKGS ;;
+    fedora) as_root dnf install -y -q $PKGS ;;
+    arch)   as_root pacman -S --needed --noconfirm $PKGS \
+              || die "pacman couldn't install the packages. If it says a package wasn't found, run 'sudo pacman -Syu' first." ;;
+    suse)   as_root zypper --non-interactive --quiet install --no-recommends $PKGS ;;
+  esac
+}
+
+# A Python that can load GTK 4, libadwaita and cairo (which draws the graph), printed with its GTK and libadwaita versions.
+find_python() {
+  local py out
+  for py in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$py" ] && [ -x "$py" ] || continue
+    out="$("$py" - <<'PY' 2>/dev/null
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_foreign("cairo")
+from gi.repository import Gtk, Adw
+print(Gtk.get_major_version(), Gtk.get_minor_version(), Adw.get_major_version(), Adw.get_minor_version())
+PY
+)" || continue
+    [ -n "$out" ] && { printf '%s %s\n' "$py" "$out"; return 0; }
+  done
+  return 1
+}
+
+latest_ref() {
+  local json
+  json="$(mktemp)"
+  if fetch "https://api.github.com/repos/$REPO/releases/latest" "$json" 2>/dev/null \
+     && grep -q '"tag_name"' "$json"; then
+    sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$json" | head -n 1
+  else
+    echo main
+  fi
+  rm -f "$json"
+}
+
+# ------------------------------------------------------------------ main
+main() {
+  SYSTEM=false UNINSTALL=false YES=false DEPS=true REF=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --system) SYSTEM=true ;;
+      --uninstall) UNINSTALL=true ;;
+      --yes|-y) YES=true ;;
+      --no-deps) DEPS=false ;;
+      --ref) [ $# -ge 2 ] || die "--ref needs a tag, branch or commit"; REF="$2"; shift ;;
+      --help|-h) usage; exit 0 ;;
+      *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+  done
+
+  case "$(uname -s)" in
+    Linux) ;;
+    Darwin) die "this installer is for Linux. On macOS, use Homebrew: brew install Iamshaibaz/pulse/pulse" ;;
+    *) die "Pulse runs on Linux and macOS only." ;;
+  esac
+
+  if [ "$SYSTEM" = true ]; then
+    DATA=/usr/local/share BIN=/usr/local/bin RUN=as_root
+  else
+    [ "$(id -u)" -ne 0 ] || [ -n "${HOME:-}" ] || die "HOME isn't set."
+    DATA="$HOME/.local/share" BIN="$HOME/.local/bin" RUN=""
+  fi
+  SHARE="$DATA/pulse" APPS="$DATA/applications" ICONS="$DATA/icons/hicolor/scalable/apps"
+  DESKTOP="$APPS/$APP_ID.desktop"
+
+  if [ "$UNINSTALL" = true ]; then
+    step "Removing Pulse"
+    $RUN rm -rf "$SHARE"
+    $RUN rm -f "$BIN/pulse" "$DESKTOP" "$ICONS/$APP_ID.svg"
+    command -v update-desktop-database >/dev/null 2>&1 && $RUN update-desktop-database "$APPS" 2>/dev/null || true
+    say "Pulse removed."
+    exit 0
+  fi
+
+  # 1. GTK 4, libadwaita and PyGObject
+  local found
+  if ! found="$(find_python)"; then
+    [ "$DEPS" = true ] || die "GTK 4, libadwaita or PyGObject is missing. Install them, or run again without --no-deps."
+    install_packages
+    found="$(find_python)" || die "GTK 4 and libadwaita still can't be loaded from Python after installing the packages."
+  fi
+  local py gtk_maj gtk_min adw_maj adw_min
+  read -r py gtk_maj gtk_min adw_maj adw_min <<<"$found"
+  if [ "$adw_maj" -lt 1 ] || { [ "$adw_maj" -eq 1 ] && [ "$adw_min" -lt "$MIN_ADW_MINOR" ]; }; then
+    die "your system has libadwaita $adw_maj.$adw_min, and Pulse needs 1.$MIN_ADW_MINOR or newer.
+It's there in Ubuntu 24.04, Debian 13, Fedora 39, current Arch and openSUSE Tumbleweed, or newer.
+On an older system you can use Homebrew on Linux instead: brew install Iamshaibaz/pulse/pulse"
+  fi
+  say "Using $py (GTK $gtk_maj.$gtk_min, libadwaita $adw_maj.$adw_min)"
+
+  # 2. Pulse itself
+  [ -n "$REF" ] || REF="$(latest_ref)"
+  step "Downloading Pulse ($REPO, $REF)"
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
+  fetch "https://github.com/$REPO/archive/$REF.tar.gz" "$TMP/pulse.tar.gz" \
+    || die "couldn't download Pulse from $REPO at $REF."
+  mkdir "$TMP/src"
+  tar -xzf "$TMP/pulse.tar.gz" -C "$TMP/src" --strip-components=1 \
+    || die "couldn't unpack the download; nothing was installed."
+  if [ ! -f "$TMP/src/icons/$APP_ID.svg" ] \
+     || ! "$py" -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$TMP/src/pulse.py"; then
+    die "the download doesn't look right; nothing was installed."
+  fi
+
+  cat >"$TMP/pulse" <<EOF
+#!/bin/sh
+exec "$py" "$SHARE/pulse.py" "\$@"
+EOF
+  cat >"$TMP/desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Pulse
+Comment=Live view of what your computer is doing
+Exec=$BIN/pulse
+Icon=$APP_ID
+Categories=System;Monitor;GTK;
+Terminal=false
+EOF
+
+  step "Installing Pulse $( [ "$SYSTEM" = true ] && echo "for every user" || echo "for you")"
+  $RUN mkdir -p "$SHARE/icons" "$BIN" "$APPS" "$ICONS"
+  $RUN install -m 644 "$TMP/src/pulse.py" "$SHARE/pulse.py"
+  $RUN install -m 644 "$TMP/src/icons/$APP_ID.svg" "$SHARE/icons/$APP_ID.svg"
+  $RUN install -m 644 "$TMP/src/icons/$APP_ID.svg" "$ICONS/$APP_ID.svg"
+  $RUN install -m 755 "$TMP/pulse" "$BIN/pulse"
+  $RUN install -m 644 "$TMP/desktop" "$DESKTOP"
+  command -v update-desktop-database >/dev/null 2>&1 && $RUN update-desktop-database "$APPS" 2>/dev/null || true
+
+  say "Installed: $BIN/pulse, and Pulse in your app menu."
+  case ":$PATH:" in
+    *":$BIN:"*) say "Start it with: pulse" ;;
+    *) say "Start it from your app menu, or with: $BIN/pulse"
+       say "(To type just 'pulse', add $BIN to your PATH.)" ;;
+  esac
+  local undo="--uninstall"
+  if [ "$SYSTEM" = true ]; then undo="--system --uninstall"; fi
+  say "To remove it later: curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash -s -- $undo"
+}
+
+main "$@"
