@@ -5,7 +5,8 @@
   </picture>
 </h1>
 
-<p align="center">A lightweight live system monitor for Linux and macOS, built with GTK 4 and libadwaita.</p>
+<p align="center">A lightweight live system monitor for Linux and macOS, built with GTK 4 and libadwaita.<br>
+It also lists what your computer is made of, all on one page.</p>
 
 <p align="center">
   <img src="docs/macos-dark.png" alt="Pulse on macOS in dark mode" width="49%">
@@ -78,7 +79,12 @@ To add that copy to your app menu, or to `~/Applications` on macOS:
 
 ## What it shows
 
-<img src="docs/linux.png" alt="Pulse on Linux, showing every section" width="46%" align="right">
+Pulse has two pages: **Live**, which shows what your computer is doing, and **Specs**, which shows
+what it is made of. Both follow your system's light or dark mode.
+
+### Live
+
+<img src="docs/linux.png" alt="Pulse's Live page on Linux, showing every section" width="46%" align="right">
 
 - **Processor**: total use, each core, and a graph of the last 60 seconds
 - **Memory** and **swap**: used and total
@@ -89,12 +95,44 @@ To add that copy to your app menu, or to `~/Applications` on macOS:
 - **Busiest apps**, sorted by processor use
 - **System**: name, version and uptime
 
-It updates once a second, and you can pause it. It follows your system's light or dark mode.
+It updates once a second, and you can pause it.
 
 On Linux it reads everything directly from `/proc` and `/sys`. On macOS it asks the kernel through
 Python's built-in `ctypes`.
 
 <br clear="right">
+
+### Specs
+
+<p align="center"><img src="docs/macos-specs.png" alt="Pulse's Specs page on a Mac mini" width="80%"></p>
+
+- **Processor**: model, cores (performance and efficiency cores, where a chip has both), threads, and top speed
+- **Memory**: size, type (such as DDR5 or LPDDR5X), speed, maker, and the slots in use
+- **Graphics**: each graphics chip, with its memory and driver on Linux, or its cores and Metal version on a Mac
+- **Displays**: each screen's model, resolution, refresh rate and size, and the highest refresh rate it supports
+- **Storage**: each drive's model, size and kind (NVMe or SATA SSD, hard disk, USB drive), how it is
+  connected and, on Linux, that connection's top speed
+- **Network**: the Wi-Fi generation and 802.11 standards your card supports, with its bands, and the
+  top speed of each Ethernet port, with the speed it is connected at
+
+**Copy** puts it all on the clipboard as text, ready to paste into a message or a support ticket.
+To print it in a terminal instead:
+
+| Pulse installed | Run |
+| --- | --- |
+| with the command above, on Linux | `pulse --specs` |
+| with the command above, on macOS | `"$(brew --prefix)/bin/python3" ~/.local/share/pulse/pulse.py --specs` |
+| from source | `python3 pulse.py --specs` |
+
+The Storage section's **Test** button measures how fast the drive with your home folder reads and
+writes: it writes a 2 GB file to your cache folder, reads it back, then deletes it. It usually takes
+a few seconds, and only runs when you click it.
+
+On Linux, Specs needs no admin rights. Two details depend on your system:
+
+- **Memory type and speed** come from the firmware's tables, which most systems share through udev.
+  Where they don't, the Memory section says so, and `sudo dmidecode -t memory` shows them.
+- **Wi-Fi standards** come from `iw`. If the Wi-Fi row asks for it, install the `iw` package.
 
 ## What macOS can't show
 
@@ -103,6 +141,10 @@ Python's built-in `ctypes`.
   only lets an app look at its own user's processes, so "Busiest apps" lists yours.
 - **Network speeds below 1 KB/s.** macOS rounds the byte counts it gives ordinary apps to whole KB, so
   speeds move in steps of about 1 KB/s.
+- **Memory speed on Apple Silicon.** macOS doesn't report it, so Specs shows the type and speed Apple
+  gives for your chip, such as LPDDR5X at 7500 MT/s for the M4, and says where they come from.
+- **How fast a drive's connection is.** macOS names the connection, such as Apple Fabric, USB or
+  Thunderbolt, but not its speed. The speed test measures the drive itself instead.
 
 The Disk card measures the Data volume, where your apps and files live.
 
