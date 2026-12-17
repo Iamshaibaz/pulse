@@ -34,7 +34,8 @@ except ImportError:
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw, GLib, Gdk  # noqa: E402
+gi.require_version("Gsk", "4.0")
+from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Gsk  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
 VERSION = "1.1.1"  # install.sh reads it from here for the Mac app
@@ -44,6 +45,9 @@ IS_MAC = sys.platform == "darwin"
 ICON_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons")
 # pulse.py also works copied on its own; then it uses the desktop's generic monitor icon
 APP_ICON = APP_ID if os.path.exists(os.path.join(ICON_DIR, APP_ID + ".svg")) else "utilities-system-monitor"
+ZOOM_LEVELS = (0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)  # the steps of Ctrl + and Ctrl -
+# Pulse's settings, such as the zoom; not in ~/.config/pulse, which is PulseAudio's
+SETTINGS_FILE = os.path.join(GLib.get_user_config_dir(), APP_ID, "settings.json")
 
 
 # ---------------------------------------------------------------- data readers
@@ -1946,10 +1950,68 @@ class SpecsPage(Adw.BreakpointBin):
 
 
 # ---------------------------------------------------------------- main window
+def load_settings():
+    """Pulse's saved settings, or {} when it has none yet or the file is damaged."""
+    try:
+        with open(SETTINGS_FILE) as f:
+            settings = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def save_setting(key, value):
+    settings = load_settings()
+    settings[key] = value
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        with open(SETTINGS_FILE + ".tmp", "w") as f:
+            json.dump(settings, f)
+        os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)
+    except OSError:
+        pass  # a home folder Pulse can't write to: the setting just isn't kept
+
+
+def saved_zoom():
+    zoom = load_settings().get("zoom")
+    if isinstance(zoom, bool) or not isinstance(zoom, (int, float)) or not math.isfinite(zoom):
+        return 1.0
+    return min(max(zoom, ZOOM_LEVELS[0]), ZOOM_LEVELS[-1])
+
+
+class ZoomLayout(Gtk.LayoutManager):
+    """Lays out its widget's child scaled by `zoom`, the way a web browser zooms a page: text, icons,
+    graphs and spacing alike. The child gets the space divided by the zoom, so it arranges itself
+    as it would in a window that much smaller or larger."""
+
+    def __init__(self, zoom):
+        super().__init__()
+        self.zoom = zoom
+
+    def do_measure(self, widget, orientation, for_size):
+        child = widget.get_first_child()
+        if child is None or not child.should_layout():
+            return 0, 0, -1, -1
+        inner = for_size if for_size < 0 else math.floor(for_size / self.zoom)
+        least, natural, _, _ = child.measure(orientation, inner)
+        return math.ceil(least * self.zoom), math.ceil(natural * self.zoom), -1, -1
+
+    def do_allocate(self, widget, width, height, baseline):
+        child = widget.get_first_child()
+        if child is None or not child.should_layout():
+            return
+        zoom = self.zoom
+        # rounding must not leave the child a pixel short of its smallest size
+        w = max(math.floor(width / zoom + 1e-6), child.measure(Gtk.Orientation.HORIZONTAL, -1)[0])
+        h = max(math.floor(height / zoom + 1e-6), child.measure(Gtk.Orientation.VERTICAL, w)[0])
+        child.allocate(w, h, -1, None if zoom == 1 else Gsk.Transform.new().scale(zoom, zoom))
+
+
 class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Pulse")
-        self.set_default_size(820, 720)
+        self.zoom = saved_zoom()
+        self.set_default_size(*self._default_size())
         # the glass colours follow the system's light or dark style, also when it changes later,
         # and High Contrast turns the glass off
         style = Adw.StyleManager.get_default()
@@ -1966,6 +2028,11 @@ class PulseWindow(Adw.ApplicationWindow):
         about_btn = Gtk.Button(icon_name="help-about-symbolic", tooltip_text="About")
         about_btn.connect("clicked", self._show_about)
         header.pack_end(about_btn)
+        # while zoomed, as in a web browser: how far, and a click goes back to 100%
+        self.zoom_btn = Gtk.Button(action_name="win.zoom-reset",
+                                   tooltip_text="Reset zoom (⌘0)" if IS_MAC else "Reset zoom (Ctrl+0)")
+        self.zoom_btn.add_css_class("numeric")
+        header.pack_end(self.zoom_btn)
         # two pages: Live, the monitor, and Specs, what the computer is made of
         self.stack = Adw.ViewStack()
         header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
@@ -1978,12 +2045,19 @@ class PulseWindow(Adw.ApplicationWindow):
         clamp.set_child(root)
         scroller.set_child(clamp)
         self.stack.add_titled_with_icon(scroller, "live", "Live", "power-profile-performance-symbolic")
-        toasts = Adw.ToastOverlay(child=self.stack)
+        # the zoom scales the pages but not the header bar, as a web browser does
+        self.zoom_layout = ZoomLayout(self.zoom)
+        toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
         self.specs_page = SpecsPage(toasts)
         self.stack.add_titled_with_icon(self.specs_page, "specs", "Specs", "computer-symbolic")
         self.stack.connect("notify::visible-child-name", self._on_page)
         toolbar.set_content(toasts)
         self.set_content(toolbar)
+        for name, step in (("zoom-in", 1), ("zoom-out", -1), ("zoom-reset", 0)):
+            action = Gio.SimpleAction(name=name)
+            action.connect("activate", self._on_zoom, step)
+            self.add_action(action)
+        self._show_zoom()
 
         # --- hero line: hostname / os / uptime
         hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -2210,6 +2284,39 @@ class PulseWindow(Adw.ApplicationWindow):
 
         self.prev_time = now
 
+    def _default_size(self):
+        """820 x 720, or bigger when zoomed in, so the pages keep their layout, up to most of the screen."""
+        if self.zoom <= 1:
+            return 820, 720
+        width, height = round(820 * self.zoom), round(720 * self.zoom)
+        monitor = Gdk.Display.get_default().get_monitors().get_item(0)
+        if monitor:
+            screen = monitor.get_geometry()
+            width = min(width, max(820, screen.width * 9 // 10))
+            height = min(height, max(720, screen.height * 9 // 10))
+        return width, height
+
+    def _on_zoom(self, _action, _param, step):
+        if step > 0:
+            zoom = next((z for z in ZOOM_LEVELS if z > self.zoom + 0.001), ZOOM_LEVELS[-1])
+        elif step < 0:
+            zoom = next((z for z in reversed(ZOOM_LEVELS) if z < self.zoom - 0.001), ZOOM_LEVELS[0])
+        else:
+            zoom = 1.0
+        if zoom != self.zoom:
+            self.zoom = zoom
+            self._show_zoom()
+            save_setting("zoom", zoom)
+
+    def _show_zoom(self):
+        self.zoom_layout.zoom = self.zoom
+        self.zoom_layout.layout_changed()
+        self.zoom_btn.set_label(f"{round(self.zoom * 100)}%")
+        self.zoom_btn.set_visible(self.zoom != 1)
+        self.lookup_action("zoom-in").set_enabled(self.zoom < ZOOM_LEVELS[-1])
+        self.lookup_action("zoom-out").set_enabled(self.zoom > ZOOM_LEVELS[0])
+        self.lookup_action("zoom-reset").set_enabled(self.zoom != 1)
+
     def _show_about(self, *_):
         about = Adw.AboutDialog(
             application_name="Pulse",
@@ -2252,6 +2359,12 @@ class PulseApp(Adw.Application):
             display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         Gtk.IconTheme.get_for_display(display).add_search_path(ICON_DIR)
         Gtk.Window.set_default_icon_name(APP_ICON)
+        # zoom keys, as in web browsers; on a Mac ⌘ works, and so does Ctrl (GTK's <Primary> is Ctrl there too)
+        mods = ("<Meta>", "<Control>") if IS_MAC else ("<Control>",)
+        for action, keys in (("win.zoom-in", ("plus", "equal", "KP_Add")),
+                             ("win.zoom-out", ("minus", "KP_Subtract")),
+                             ("win.zoom-reset", ("0", "KP_0"))):
+            self.set_accels_for_action(action, [mod + key for mod in mods for key in keys])
         if IS_MAC:
             set_dock_icon(os.path.join(ICON_DIR, "Pulse.icns"))
         win = self.props.active_window or PulseWindow(self)

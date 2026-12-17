@@ -189,6 +189,7 @@ main() {
 
   if [ "$UNINSTALL" = true ]; then
     step "Removing Pulse"
+    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/$APP_ID"  # its settings, such as the zoom
     if [ "$MAC" = true ]; then
       rm -rf "$SHARE" "$HOME/Applications/Pulse.app"
       say "Pulse removed. GTK and the rest stay in Homebrew."
