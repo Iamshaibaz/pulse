@@ -3,16 +3,26 @@
 
 On Linux it reads everything straight from /proc and /sys; on macOS it asks the kernel through
 ctypes. Either way it needs no extra packages.
+
+Its Specs page lists what the computer is made of; `pulse.py --specs` prints the same in a terminal.
 """
 import os
+import re
 import sys
+import glob
+import gzip
+import json
 import math
+import mmap
 import time
+import fcntl
 import ctypes
 import shutil
 import socket
 import struct
 import platform
+import plistlib
+import threading
 import subprocess
 
 import gi
@@ -476,6 +486,1075 @@ def human_bytes(n, per_sec=False, base=1024):
         n /= base
 
 
+# ---------------------------------------------------------------- system specs
+# What the computer is made of, for the Specs page and `pulse.py --specs`. Read once, away from the
+# window (system_profiler takes seconds), and without admin rights. Whatever can't be read is left
+# out, and the page says "Not available" there.
+NA = "Not available"
+SYSFS, PROCFS = "/sys", "/proc"
+UDEV_DMI = "/run/udev/data/+dmi:id"  # udev's copy of the firmware's memory tables, which anyone may read
+
+
+def _read(path, default=None):
+    """A small file's text, such as a /sys entry, stripped; or default if it can't be read."""
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def _run(*cmd, timeout=15, env=None):
+    """What a command prints, or "" if it is missing, fails or takes too long."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              env=env).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe(what, read, default):
+    """read(), or default if it fails: one part that can't be read mustn't cost the others."""
+    try:
+        return read()
+    except Exception as e:  # each part comes from a different place, with its own surprises
+        print(f"Pulse: couldn't read the {what}: {e!r}", file=sys.stderr)
+        return default
+
+
+def format_size(n, base=1000):
+    """24 GB, 251 GB, 1.9 TB: whole numbers from 100 up, else one decimal unless it is .0"""
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    i = 0
+    while n >= base and i < len(units) - 1:
+        n /= base
+        i += 1
+    text = f"{n:.1f}"
+    if n >= 100 or text.endswith(".0"):
+        text = f"{n:.0f}"
+    return f"{text} {units[i]}"
+
+
+def format_ghz(hz):
+    return f"{hz / 1e9:.2f}".rstrip("0").rstrip(".") + " GHz"
+
+
+def format_mbps(mbps):
+    """272 Mb/s, 1 Gb/s, 2.5 Gb/s."""
+    return f"{round(mbps / 1000, 1):g} Gb/s" if mbps >= 1000 else f"{round(mbps):g} Mb/s"
+
+
+def format_res(size):
+    return f"{size[0]} × {size[1]}"
+
+
+def join_and(items):
+    """"a", "a and b", "a, b and c"."""
+    items = [str(i) for i in items]
+    return ", ".join(items[:-1]) + " and " + items[-1] if len(items) > 1 else "".join(items)
+
+
+# short names for makers that hardware tables spell out in full
+SHORT_MAKERS = (("advanced micro devices", "AMD"), ("asustek", "ASUS"), ("hewlett", "HP"), ("micro-star", "MSI"),
+                ("nvidia", "NVIDIA"), ("mediatek", "MediaTek"), ("qualcomm", "Qualcomm"), ("realtek", "Realtek"),
+                ("intel", "Intel"), ("broadcom", "Broadcom"), ("samsung", "Samsung"), ("lenovo", "Lenovo"),
+                ("dell", "Dell"), ("gigabyte", "Gigabyte"), ("apple", "Apple"), ("red hat", "Red Hat"),
+                ("marvell", "Marvell"), ("aquantia", "Aquantia"), ("microsoft", "Microsoft"), ("acer", "Acer"),
+                ("innotek", "VirtualBox"), ("vmware", "VMware"), ("sk hynix", "SK hynix"), ("hynix", "SK hynix"),
+                ("micron", "Micron"), ("kingston", "Kingston"), ("toshiba", "Toshiba"),
+                ("western digital", "Western Digital"))
+
+
+def short_maker(name):
+    """"Intel Corporation" -> "Intel", "ASUSTeK COMPUTER INC." -> "ASUS"."""
+    if not name:
+        return None
+    low = name.lower()
+    for key, short in SHORT_MAKERS:
+        if low.startswith(key):
+            return short
+    short = re.sub(r"[,.]?\s+(inc|corp|corporation|co|ltd|llc|gmbh|limited|technologies|technology)\b\.?",
+                   "", name, flags=re.I).strip(" ,.")
+    return short.title() if short.isupper() and len(short) > 4 else short or name
+
+
+def _maker(name):
+    """A memory maker's name, or None for the placeholders and raw numbers firmware often has instead."""
+    if not name or re.fullmatch(r"(?i)\s*(unknown|undefined|not specified|manufacturer\s*\d*|0x[0-9a-f]+|"
+                                r"[0-9a-f]{4,})\s*", name):
+        return None
+    return short_maker(name.strip())
+
+
+# ---- displays: their EDID, which Linux and macOS both pass on as the display sends it
+# display makers by the three-letter code in their EDID
+DISPLAY_MAKERS = {"ACI": "ASUS", "ACR": "Acer", "AOC": "AOC", "APP": "Apple", "AUO": "AU Optronics",
+                  "AUS": "ASUS", "BNQ": "BenQ", "BOE": "BOE", "CMN": "Innolux", "CSO": "CSOT", "DEL": "Dell",
+                  "ENC": "EIZO", "GBT": "Gigabyte", "GSM": "LG", "HKC": "HKC", "HPN": "HP", "HSD": "HannStar",
+                  "HWP": "HP", "IVM": "iiyama", "IVO": "InfoVision", "LEN": "Lenovo", "LGD": "LG Display",
+                  "MEI": "Panasonic", "MSI": "MSI", "NEC": "NEC", "PHL": "Philips", "SAM": "Samsung",
+                  "SDC": "Samsung Display", "SHP": "Sharp", "SNY": "Sony", "TMA": "Tianma", "VSC": "ViewSonic",
+                  "XMI": "Xiaomi"}
+
+
+def edid_maker(code):
+    """The maker named by an EDID's 16-bit maker code: three letters, five bits each."""
+    letters = "".join(chr(64 + (code >> shift & 31)) for shift in (10, 5, 0))
+    return DISPLAY_MAKERS.get(letters, letters)
+
+
+def parse_edid(data):
+    """Name, maker, native resolution, top refresh rate and size (mm) from a display's EDID."""
+    if len(data) < 128 or data[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return {}
+    d = {"maker": edid_maker(data[8] << 8 | data[9])}
+    timings, text = [], None
+    for off in range(54, 126, 18):  # four descriptors: timings, or text such as the display's name
+        block = data[off:off + 18]
+        if block[0] or block[1]:
+            timings.append(_edid_timing(block))
+        elif block[3] == 0xFC:
+            d["name"] = _edid_text(block)
+        elif block[3] == 0xFE and text is None:
+            text = _edid_text(block)
+    if not d.get("name") and text:  # laptop panels put their part number here instead
+        d["name"] = text
+    for start in range(128, len(data) - 127, 128):
+        ext = data[start:start + 128]
+        if ext[0] == 0x02 and 4 <= ext[2] < 128:  # CTA-861: more timings after its data blocks
+            for off in range(ext[2], 110, 18):
+                if not (ext[off] or ext[off + 1]):
+                    break
+                timings.append(_edid_timing(ext[off:off + 18]))
+        elif ext[0] == 0x70:  # DisplayID: where fast monitors often list their highest refresh rates
+            off, end = 5, min(5 + ext[2], 127)
+            while off + 3 <= end and (ext[off] or ext[off + 2]):
+                tag, size = ext[off], ext[off + 2]
+                if tag in (0x03, 0x22):  # detailed timings, type I (10 kHz units) and type VII (1 kHz)
+                    for t in range(off + 3, min(off + 3 + size, end) - 19, 20):
+                        timings.append(_displayid_timing(ext[t:t + 20], 10_000 if tag == 0x03 else 1_000))
+                off += 3 + size
+    timings = [t for t in timings if t]
+    if timings:
+        d["native"] = timings[0][:2]  # the first timing is the display's preferred one
+        d["max_hz"] = max(hz for w, h, hz in timings if (w, h) == d["native"])
+    # the size: in mm in the preferred timing, else in cm in the header (0 for projectors)
+    mm = (data[66] | (data[68] & 0xF0) << 4, data[67] | (data[68] & 0x0F) << 8) if data[54] or data[55] else (0, 0)
+    if min(mm) < 50:  # some put the aspect ratio there instead
+        mm = (data[21] * 10, data[22] * 10)
+    if min(mm) >= 50:
+        d["mm"] = mm
+    return d
+
+
+def _edid_timing(b):
+    """(width, height, refresh rate) of an EDID detailed timing."""
+    clock = (b[0] | b[1] << 8) * 10_000
+    w, h = b[2] | (b[4] & 0xF0) << 4, b[5] | (b[7] & 0xF0) << 4
+    total = (w + (b[3] | (b[4] & 0x0F) << 8)) * (h + (b[6] | (b[7] & 0x0F) << 8))
+    return (w, h, clock / total) if w and h and clock else None
+
+
+def _displayid_timing(b, unit):
+    """(width, height, refresh rate) of a DisplayID detailed timing, whose numbers are stored minus one."""
+    clock = ((b[0] | b[1] << 8 | b[2] << 16) + 1) * unit
+    w, h = (b[4] | b[5] << 8) + 1, (b[12] | b[13] << 8) + 1
+    return w, h, clock / ((w + (b[6] | b[7] << 8) + 1) * (h + (b[14] | b[15] << 8) + 1))
+
+
+def _edid_text(b):
+    return b[5:18].split(b"\n")[0].decode("cp437").strip() or None
+
+
+# ---- Wi-Fi standards
+WIFI_STANDARDS = ("a", "b", "g", "n", "ac", "ax", "be")  # 802.11 letters, oldest first
+WIFI_GENERATIONS = (("be", "Wi-Fi 7"), ("ax", "Wi-Fi 6"), ("ac", "Wi-Fi 5"), ("n", "Wi-Fi 4"))
+
+
+def wifi_generation(standards, bands):
+    """"Wi-Fi 6E" for 802.11ax on the 6 GHz band, and so on."""
+    for std, name in WIFI_GENERATIONS:
+        if std in standards:
+            return name + "E" if std == "ax" and "6" in bands else name
+    return None
+
+
+# ---------------------------------------------------------------- Linux specs
+def _dmi(key):
+    value = (_read(f"{SYSFS}/class/dmi/id/{key}") or "").strip()
+    junk = {"", "to be filled by o.e.m.", "system product name", "system manufacturer", "system version",
+            "default string", "not applicable", "not specified", "none", "o.e.m.", "oem", "x.x",
+            "0123456789", "type1productconfigid", "invalid", "unknown", "base board product name"}
+    return None if value.lower() in junk else value
+
+
+def linux_computer():
+    vendor, name = _dmi("sys_vendor"), _dmi("product_name")
+    if vendor and vendor.upper() == "LENOVO" and _dmi("product_version"):
+        name = _dmi("product_version")  # Lenovo puts the model's name here, and a part number in product_name
+    if not name:  # most home-built PCs: the motherboard instead
+        vendor, name = _dmi("board_vendor"), _dmi("board_name")
+    if not name:  # the Raspberry Pi and other boards described by a device tree
+        vendor, name = None, (_read(f"{PROCFS}/device-tree/model") or "").strip("\x00 ") or None
+    maker = short_maker(vendor)
+    if name and maker and not name.lower().startswith(maker.lower()):
+        name = f"{maker} {name}"
+    return {"model": name, "os": read_os_name(), "kernel": f"Linux {platform.release()}",
+            "arch": platform.machine()}
+
+
+def _cpulist(text):
+    """The CPU numbers in a kernel list such as "0-3,8-11"."""
+    cpus = set()
+    for part in (text or "").split(","):
+        first, _, last = part.strip().partition("-")
+        if first.isdigit() and (not last or last.isdigit()):
+            cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def linux_cpu():
+    cpu, names = {}, []
+    for line in (_read(f"{PROCFS}/cpuinfo") or "").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "model name" and value.strip() not in names:
+            names.append(value.strip())
+    if not names:  # ARM's /proc/cpuinfo has only part numbers; lscpu knows the cores' names
+        for line in _run("lscpu", env=dict(os.environ, LC_ALL="C")).splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "Model name" and value.strip() not in names + ["-", ""]:  # "-": unknown
+                names.append(value.strip())
+    if names:
+        cpu["model"] = " + ".join(" ".join(re.sub(r"\((R|TM)\)", "", n, flags=re.I).split()) for n in names)
+
+    base = f"{SYSFS}/devices/system/cpu"
+    online = _cpulist(_read(f"{base}/online")) or set(range(os.cpu_count() or 1))
+    core_of = {}  # cpu -> its core; hyper-threads share one
+    for n in online:
+        topo = f"{base}/cpu{n}/topology"
+        core = _read(f"{topo}/core_id")
+        if core is not None:
+            core_of[n] = (_read(f"{topo}/physical_package_id"), _read(f"{topo}/cluster_id"), core)
+    cpu["threads"] = len(online)
+    if core_of:
+        cpu["cores"] = len(set(core_of.values()))
+        packages = {core[0] for core in core_of.values()}
+        if len(packages) > 1:
+            cpu["sockets"] = len(packages)
+    # Intel's hybrid processors list their performance and efficiency cores apart
+    perf = _cpulist(_read(f"{SYSFS}/devices/cpu_core/cpus")) & online
+    eff = _cpulist(_read(f"{SYSFS}/devices/cpu_atom/cpus")) & online
+    if perf and eff and core_of:
+        cpu["perf_cores"] = len({core_of.get(n) for n in perf})
+        cpu["eff_cores"] = len({core_of.get(n) for n in eff})
+
+    def hz(n, name):
+        khz = _int(_read(f"{base}/cpu{n}/cpufreq/{name}"))
+        return khz * 1000 if khz else None
+    tops = {n: hz(n, "cpuinfo_max_freq") for n in online}
+    if any(tops.values()):
+        cpu["max_hz"] = max(t for t in tops.values() if t)
+        eff_tops = [tops[n] for n in eff if tops.get(n)]
+        if eff_tops and max(eff_tops) < cpu["max_hz"]:
+            cpu["eff_max_hz"] = max(eff_tops)
+    bases = [b for b in (hz(n, "base_frequency") for n in (perf or online)) if b]
+    if bases:
+        cpu["base_hz"] = max(bases)
+    else:  # Intel's names end with it, as in "@ 2.90GHz"
+        m = re.search(r"@\s*([\d.]+)\s*GHz", cpu.get("model", ""))
+        if m:
+            cpu["base_hz"] = float(m.group(1)) * 1e9
+    return cpu
+
+
+PCI_IDS = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids",
+           "/usr/share/hwdata/pci.ids.gz", "/usr/share/misc/pci.ids.gz")
+_pci_ids = []  # the list of PCI names, read once
+
+
+def pci_name(vendor, device, subvendor=None, subdevice=None):
+    """(vendor, device, subsystem) names for PCI ids such as "0x10de", from the pci.ids file most Linux
+    systems have. The subsystem is the card built around the chip, if pci.ids knows it."""
+    if not _pci_ids:
+        text = ""
+        for path in PCI_IDS:
+            try:
+                with (gzip.open if path.endswith(".gz") else open)(path, "rt", errors="replace") as f:
+                    text = f.read()
+                break
+            except OSError:
+                continue
+        _pci_ids.append(text)
+    text = _pci_ids[0]
+    v, d, sv, sd = ((x or "")[2:].lower() for x in (vendor, device, subvendor, subdevice))
+    m = re.search(rf"^{v}  (.+)$", text, re.M) if re.fullmatch(r"[0-9a-f]{4}", v) else None
+    if not m:
+        return None, None, None
+    end = re.compile(r"^[^\t#\n]", re.M).search(text, m.end() + 1)  # the next vendor
+    section = text[m.end():end.start() if end else len(text)]
+    dm = re.search(rf"^\t{d}  (.+)$", section, re.M) if re.fullmatch(r"[0-9a-f]{4}", d) else None
+    sub = None
+    if dm and re.fullmatch(r"[0-9a-f]{4}", sv) and re.fullmatch(r"[0-9a-f]{4}", sd):
+        rest = section[dm.end():]
+        stop = re.search(r"^\t[^\t]", rest, re.M)  # the next device
+        sm = re.search(rf"^\t\t{sv} {sd}  (.+)$", rest[:stop.start() if stop else len(rest)], re.M)
+        sub = sm and sm.group(1).strip()
+    return m.group(1).strip(), dm and dm.group(1).strip(), sub
+
+
+def pci_device_name(device_dir, card=False):
+    """"NVIDIA GeForce RTX 3070" for a PCI device. With card, the name of the card built around the chip
+    if pci.ids knows it, as in "Wi-Fi 6E AX211" for an Intel chip it calls "CNVi WiFi"."""
+    vendor, device = _read(device_dir + "/vendor"), _read(device_dir + "/device")
+    vname, dname, sub = pci_name(vendor, device, _read(device_dir + "/subsystem_vendor"),
+                                 _read(device_dir + "/subsystem_device"))
+    maker = short_maker(vname)
+    if card and sub:  # "Dual Band Wi-Fi 6E(802.11ax) AX211 160MHz 2x2 [Garfield Peak]": code name in brackets
+        dname = re.sub(r"\s*\[[^\]]*\]\s*$", "", sub)
+    elif dname:  # "GA104 [GeForce RTX 3070]": the brackets hold the product
+        m = re.search(r"\[([^\]]+)\]\s*$", dname)
+        if m and not dname.startswith("["):
+            dname = m.group(1)
+    else:
+        ids = f"{(vendor or '')[2:]}:{(device or '')[2:]}"
+        return f"{maker} device {ids}" if maker else f"PCI device {ids}"
+    return dname if not maker or dname.lower().startswith(maker.lower()) else f"{maker} {dname}"
+
+
+def _driver(device_dir):
+    link = os.path.join(device_dir, "driver")
+    return os.path.basename(os.path.realpath(link)) if os.path.islink(link) else None
+
+
+def linux_gpus():
+    gpus = []
+    for dev in sorted(glob.glob(f"{SYSFS}/bus/pci/devices/*")):
+        if not (_read(dev + "/class") or "").startswith("0x03"):  # display controllers
+            continue
+        slot = os.path.basename(dev)
+        gpu = {"name": pci_device_name(dev), "driver": _driver(dev), "slot": slot}
+        m = re.search(r"^Model:\s*(.+)$", _read(f"{PROCFS}/driver/nvidia/gpus/{slot}/information") or "", re.M)
+        if m:  # NVIDIA's own driver knows the exact model
+            gpu["name"] = m.group(1).strip()
+        vram = _int(_read(dev + "/mem_info_vram_total"))  # AMD's driver tells its memory
+        if vram:
+            gpu["vram"] = vram
+        gpus.append(gpu)
+    if any(g["driver"] == "nvidia" for g in gpus):  # NVIDIA's tells it through nvidia-smi
+        for line in _run("nvidia-smi", "--query-gpu=pci.bus_id,memory.total",
+                         "--format=csv,noheader,nounits").splitlines():
+            bus, _, mib = line.partition(",")
+            for g in gpus:
+                if bus.strip() and g["slot"][-7:].lower() == bus.strip()[-7:].lower() and _int(mib.strip()):
+                    g["vram"] = _int(mib.strip()) << 20
+    if not gpus:  # boards whose graphics aren't on PCI, such as the Raspberry Pi's
+        for card in sorted(glob.glob(f"{SYSFS}/class/drm/card*")):
+            driver = _driver(card + "/device") if re.fullmatch(r"card\d+", os.path.basename(card)) else None
+            if driver:
+                gpus.append({"name": f"Built-in graphics ({driver})"})
+    return gpus
+
+
+def linux_memory():
+    udev = {}
+    for line in (_read(UDEV_DMI) or "").splitlines():
+        key, sep, value = line[2:].partition("=")
+        if line.startswith("E:") and sep:
+            udev[key] = value
+    slots = sorted({int(m.group(1)) for m in (re.match(r"MEMORY_DEVICE_(\d+)_", k) for k in udev) if m})
+    modules = []
+    for i in slots:
+        p = f"MEMORY_DEVICE_{i}_"
+        size = _int(udev.get(p + "SIZE"))
+        if size and udev.get(p + "PRESENT") != "0":
+            modules.append({"size": size, "type": udev.get(p + "TYPE"), "speed": _int(udev.get(p + "SPEED_MTS")),
+                            "running": _int(udev.get(p + "CONFIGURED_SPEED_MTS")),
+                            "maker": _maker(udev.get(p + "MANUFACTURER")), "form": udev.get(p + "FORM_FACTOR")})
+    if not modules:
+        return {"total": _linux_installed_memory(),
+                "why": "Here Linux shares the type and speed only with administrators: "
+                       "sudo dmidecode -t memory shows them"}
+
+    def known(values):
+        return list(dict.fromkeys(v for v in values if v and v.lower() not in ("unknown", "other")))
+    forms = known(m["form"] for m in modules)
+    speeds = [m["speed"] for m in modules if m["speed"]]
+    running = [m["running"] for m in modules if m["running"]]
+    soldered = "Row Of Chips" in forms or any((m["type"] or "").startswith("LPDDR") for m in modules)
+    return {"total": sum(m["size"] for m in modules), "modules": [m["size"] for m in modules],
+            "slots": None if soldered else _int(udev.get("MEMORY_ARRAY_NUM_DEVICES")) or len(slots),
+            "type": "/".join(known(m["type"] for m in modules)) or None,
+            "makers": known(m["maker"] for m in modules),
+            "form": None if soldered else "/".join(forms) or None,
+            "speed": max(speeds) if speeds else None, "running": min(running) if running else None}
+
+
+def _linux_installed_memory():
+    """Installed memory from the kernel's memory blocks: a little more than MemTotal, which leaves out
+    what the kernel keeps for itself."""
+    try:
+        block = int(_read(f"{SYSFS}/devices/system/memory/block_size_bytes"), 16)
+    except (TypeError, ValueError):
+        block = 0
+    online = [b for b in glob.glob(f"{SYSFS}/devices/system/memory/memory[0-9]*") if _read(b + "/online") == "1"]
+    if block and online:
+        return block * len(online)
+    m = re.search(r"^MemTotal:\s+(\d+) kB", _read(f"{PROCFS}/meminfo") or "", re.M)
+    return int(m.group(1)) * 1024 if m else None
+
+
+# PCIe link speed in GT/s -> (generation, GB/s each lane carries)
+PCIE_GENERATIONS = {2.5: ("1.0", 0.25), 5.0: ("2.0", 0.5), 8.0: ("3.0", 0.985), 16.0: ("4.0", 1.969),
+                    32.0: ("5.0", 3.938), 64.0: ("6.0", 7.563)}
+
+
+def pcie_link(device_dir):
+    """("PCIe 4.0 ×4", its top speed in bytes/s) for a PCI device's link, or (None, None)."""
+    speed = re.match(r"([\d.]+) GT/s", _read(device_dir + "/current_link_speed") or "")
+    width = _int(_read(device_dir + "/current_link_width"))
+    gen = speed and PCIE_GENERATIONS.get(float(speed.group(1)))
+    return (f"PCIe {gen[0]} ×{width}", gen[1] * width * 1e9) if gen and width else (None, None)
+
+
+def _usb_mbps(real_path):
+    """The link speed in Mb/s of the USB device a /sys path sits under, or None."""
+    parts = real_path.split("/")
+    for i in range(len(parts) - 1, 0, -1):
+        if re.fullmatch(r"\d+-[\d.]+", parts[i]):
+            try:
+                return float(_read("/".join(parts[:i + 1]) + "/speed"))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def linux_disks():
+    disks = []
+    for path in sorted(glob.glob(f"{SYSFS}/block/*")):
+        name = os.path.basename(path)
+        size = (_int(_read(path + "/size")) or 0) * 512  # in 512-byte sectors, whatever the disk's own
+        if not size or name.startswith(("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "drbd")) \
+                or re.search(r"boot\d|rpmb|^nvme\d+c\d+", name):  # eMMC's hidden parts, NVMe's paths
+            continue
+        real, dev = os.path.realpath(path), path + "/device"
+        model = " ".join((_read(dev + "/model") or _read(dev + "/name") or "").split())
+        vendor = (_read(dev + "/vendor") or "").strip()  # SCSI's, such as "SanDisk"; a number on virtio
+        if model and vendor and vendor.upper() not in ("ATA", "NVME") and not vendor.startswith("0x") \
+                and not model.lower().startswith(vendor.lower()):
+            model = f"{vendor} {model}"
+        disk = {"model": model or name, "size": size, "internal": _read(path + "/removable") != "1"}
+        if name.startswith("nvme"):
+            pci_dev = os.path.realpath(dev + "/device")
+            disk["kind"] = "NVMe SSD"
+            disk["link"], disk["max_bps"] = pcie_link(pci_dev)
+            if _read(pci_dev + "/removable") == "removable":  # behind a Thunderbolt or USB4 port
+                disk["internal"] = False
+        elif "/usb" in real:
+            disk.update(kind="USB drive", internal=False)
+            mbps = _usb_mbps(real)
+            disk["link"] = mbps and f"USB {format_mbps(mbps)}"
+        elif name.startswith("mmcblk"):
+            disk["kind"] = {"SD": "SD card", "MMC": "eMMC"}.get(_read(dev + "/type"), "memory card")
+        elif name.startswith(("vd", "xvd")) or "/virtio" in real:
+            disk["kind"] = "virtual disk"
+        else:
+            disk["kind"] = "hard disk" if _read(path + "/queue/rotational") == "1" else "SSD"
+            m = re.search(r"/ata(\d+)/", real)
+            sata = (m and _read(f"{SYSFS}/class/ata_link/link{m.group(1)}/sata_spd")) or ""
+            if sata[:1].isdigit():  # "6.0 Gbps"
+                disk["link"] = f"SATA {float(sata.split()[0]):g} Gb/s"
+        disks.append(disk)
+    return disks
+
+
+def linux_displays():
+    displays = []
+    for conn in sorted(glob.glob(f"{SYSFS}/class/drm/card*-*")):
+        if _read(conn + "/status") != "connected":
+            continue
+        try:
+            with open(conn + "/edid", "rb") as f:
+                d = parse_edid(f.read())
+        except OSError:
+            d = {}
+        d["connector"] = os.path.basename(conn).split("-", 1)[1]  # "HDMI-A-1"
+        d["builtin"] = d["connector"].startswith(("eDP", "LVDS", "DSI"))
+        m = re.match(r"(\d+)x(\d+)", _read(conn + "/modes") or "")
+        if not d.get("native") and m:  # without an EDID, the driver lists the preferred mode first
+            d["native"] = (int(m.group(1)), int(m.group(2)))
+        displays.append(d)
+    return sorted(displays, key=lambda d: not d["builtin"])  # a laptop's own screen first
+
+
+def _net_chip(device_dir, card=False):
+    """A network adapter's name: from pci.ids for a card, from the device itself over USB."""
+    real = os.path.realpath(device_dir)
+    for _ in range(3):  # USB adapters and virtio ones sit a level below the device that names them
+        if os.path.exists(real + "/idVendor"):
+            return " ".join(filter(None, (_read(real + "/manufacturer"), _read(real + "/product")))) or None
+        if os.path.exists(real + "/vendor") and os.path.exists(real + "/class"):
+            return pci_device_name(real, card)
+        real = os.path.dirname(real)
+    return None
+
+
+def iw_capabilities(text):
+    """The standards and bands a Wi-Fi adapter supports, from `iw phy <phy> info`."""
+    freqs = [float(f) for f in re.findall(r"\*\s+([\d.]+) MHz", text)]
+    bands = [band for band, low, high in (("2.4", 2400, 2500), ("5", 4900, 5900), ("6", 5925, 7125))
+             if any(low <= f <= high for f in freqs)]
+    standards = (["a"] if "5" in bands else []) + (["b", "g"] if "2.4" in bands else [])
+    for std, mark in (("n", r"HT20|HT Max RX|HT TX/RX MCS"), ("ac", r"VHT Capabilities"),
+                      ("ax", r"\bHE (Iftypes|MAC Capabilities)"), ("be", r"\bEHT (Iftypes|MAC Capabilities)")):
+        if re.search(mark, text):
+            standards.append(std)
+    return {"standards": standards, "bands": bands}
+
+
+def iw_link(text):
+    """The Wi-Fi connection now (standard, band, speed), from `iw dev <dev> link`, or None."""
+    if not text.startswith("Connected"):
+        return None
+    link = {}
+    freq = re.search(r"freq:\s*([\d.]+)", text)
+    if freq:
+        f = float(freq.group(1))
+        link["band"] = "2.4" if f < 2500 else "5" if f < 5925 else "6"
+    rate = re.search(r"tx bitrate:\s*([\d.]+) MBit/s(.*)", text)
+    if rate:
+        link["rate"] = float(rate.group(1))
+        link["standard"] = next((f"802.11{std}" for mark, std in (("EHT-MCS", "be"), ("HE-MCS", "ax"),
+                                 ("VHT-MCS", "ac"), ("MCS", "n")) if mark in rate.group(2)), None)
+    return link
+
+
+SIOCETHTOOL, ETHTOOL_GSET, ETHTOOL_GLINKSETTINGS = 0x8946, 0x1, 0x4C  # <linux/sockios.h>, <linux/ethtool.h>
+# the speed in Mb/s of each ethtool link mode bit (enum ethtool_link_mode_bit_indices)
+ETHTOOL_MODES = {0: 10, 1: 10, 2: 100, 3: 100, 4: 1000, 5: 1000, 12: 10000, 15: 2500, 17: 1000, 18: 10000,
+                 19: 10000, 21: 20000, 22: 20000, 23: 40000, 24: 40000, 25: 40000, 26: 40000, 27: 56000,
+                 28: 56000, 29: 56000, 30: 56000, 31: 25000, 32: 25000, 33: 25000, 34: 50000, 35: 50000,
+                 36: 100000, 37: 100000, 38: 100000, 39: 100000, 40: 50000, 41: 1000, 42: 10000, 43: 10000,
+                 44: 10000, 45: 10000, 46: 10000, 47: 2500, 48: 5000}
+
+
+def ethtool_link(iface):
+    """An Ethernet port's fastest supported speed and its speed now (Mb/s), asked from its driver
+    the way `ethtool` does (reading needs no admin rights)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        def ask(buf):  # struct ifreq: the interface's name, then a pointer to buf
+            ifreq = struct.pack("16sP", iface.encode()[:15], ctypes.addressof(buf)).ljust(40, b"\0")
+            fcntl.ioctl(sock.fileno(), SIOCETHTOOL, ifreq)
+        try:
+            # struct ethtool_link_settings: asked twice, first for how many 32-bit words a mask of modes takes
+            head = ctypes.create_string_buffer(48)
+            struct.pack_into("I", head, 0, ETHTOOL_GLINKSETTINGS)
+            ask(head)
+            words = -struct.unpack_from("b", head, 15)[0]
+            if words <= 0:
+                raise OSError("no link modes")
+            buf = ctypes.create_string_buffer(48 + 3 * 4 * words)  # supported, advertised, partner's
+            struct.pack_into("I", buf, 0, ETHTOOL_GLINKSETTINGS)
+            struct.pack_into("b", buf, 15, words)
+            ask(buf)
+            speed, duplex = struct.unpack_from("IB", buf, 4)
+            supported = sum(w << 32 * i for i, w in enumerate(struct.unpack_from(f"{words}I", buf, 48)))
+        except OSError:  # drivers from before it: struct ethtool_cmd
+            buf = ctypes.create_string_buffer(44)
+            struct.pack_into("I", buf, 0, ETHTOOL_GSET)
+            ask(buf)
+            supported, = struct.unpack_from("I", buf, 4)
+            low, duplex = struct.unpack_from("HB", buf, 12)
+            speed = low | struct.unpack_from("H", buf, 28)[0] << 16
+    modes = [mbps for bit, mbps in ETHTOOL_MODES.items() if supported >> bit & 1]
+    return {"max": max(modes) if modes else None, "speed": speed if 0 < speed < 0xFFFFFFFF else None,
+            "half_duplex": duplex == 0}
+
+
+def linux_network():
+    """(Wi-Fi adapters, Ethernet ports): what each supports, and its connection now."""
+    wifi, wired = [], []
+    iw = shutil.which("iw", path=os.pathsep.join((os.environ.get("PATH", ""), "/usr/sbin", "/sbin")))
+    for path in sorted(glob.glob(f"{SYSFS}/class/net/*")):
+        iface = os.path.basename(path)
+        if not os.path.exists(path + "/device"):  # bridges, VPNs, containers': not hardware
+            continue
+        connected = _read(path + "/carrier") == "1"
+        if os.path.isdir(path + "/wireless") or os.path.exists(path + "/phy80211"):
+            chip = _net_chip(path + "/device", card=True)
+            w = {"iface": iface, "name": chip, "standards": [], "bands": [], "connected": connected}
+            phy = _read(path + "/phy80211/name")
+            if iw and phy:
+                w.update(iw_capabilities(_run(iw, "phy", phy, "info")))
+                w["link"] = iw_link(_run(iw, "dev", iface, "link")) if connected else None
+            m = re.search(r"Wi-?Fi\s?(7|6E|6|5)\b", chip or "", re.I)
+            if not w["standards"] and m:  # without iw, a chip name such as "Wi-Fi 6E AX211" still says
+                w["generation"] = f"Wi-Fi {m.group(1).upper()}"
+            w["no_iw"] = not iw
+            wifi.append(w)
+        elif _read(path + "/type") == "1":  # Ethernet
+            port = {"iface": iface, "name": _net_chip(path + "/device"), "connected": connected}
+            try:
+                port.update(ethtool_link(iface))
+            except OSError:  # a driver that doesn't say, such as many virtual ones
+                pass
+            if connected and not port.get("speed"):
+                port["speed"] = _int(_read(path + "/speed"))
+            wired.append(port)
+    return wifi, wired
+
+
+def linux_specs():
+    wifi, wired = _safe("network adapters", linux_network, ([], []))
+    return {"computer": _safe("computer's model", linux_computer, {}), "cpu": _safe("processor", linux_cpu, {}),
+            "gpus": _safe("graphics", linux_gpus, []), "memory": _safe("memory", linux_memory, {}),
+            "disks": _safe("disks", linux_disks, []), "displays": _safe("displays", linux_displays, []),
+            "wifi": wifi, "ethernet": wired}
+
+
+# ---------------------------------------------------------------- macOS specs
+# Apple's chips don't report their memory's speed: their rated type and speed (MT/s), from Apple's specs
+APPLE_MEMORY = {"M1": ("LPDDR4X", 4266), "M1 Pro": ("LPDDR5", 6400), "M1 Max": ("LPDDR5", 6400),
+                "M1 Ultra": ("LPDDR5", 6400), "M2": ("LPDDR5", 6400), "M2 Pro": ("LPDDR5", 6400),
+                "M2 Max": ("LPDDR5", 6400), "M2 Ultra": ("LPDDR5", 6400), "M3": ("LPDDR5", 6400),
+                "M3 Pro": ("LPDDR5", 6400), "M3 Max": ("LPDDR5", 6400), "M3 Ultra": ("LPDDR5", 6400),
+                "M4": ("LPDDR5X", 7500), "M4 Pro": ("LPDDR5X", 8533), "M4 Max": ("LPDDR5X", 8533),
+                "M5": ("LPDDR5X", 9600)}
+# resolutions system_profiler names instead of giving numbers
+NAMED_RESOLUTIONS = {"720p": (1280, 720), "1080p": (1920, 1080), "1440p": (2560, 1440), "qhd": (2560, 1440),
+                     "wqhd": (2560, 1440), "2160p": (3840, 2160), "4k": (3840, 2160), "uhd": (3840, 2160),
+                     "5k": (5120, 2880), "wuxga": (1920, 1200)}
+
+
+def mac_profile(*types):
+    """system_profiler's report on some of its data types, as a dict."""
+    try:
+        return json.loads(_run("/usr/sbin/system_profiler", "-json", *types, timeout=60) or "{}")
+    except ValueError:
+        return {}
+
+
+def mac_plist(*cmd):
+    """A command's property-list output, such as ioreg's or diskutil's, or {}."""
+    try:
+        return plistlib.loads(_run(*cmd).encode())
+    except Exception:  # empty or cut-off output: plistlib raises its own and expat's errors
+        return {}
+
+
+def mac_cpu():
+    def number(name):
+        try:
+            return mac_sysctl(name, ctypes.c_int64()).value or None
+        except OSError:
+            return None
+    cpu = {"model": read_cpu_model(), "cores": number("hw.physicalcpu"), "threads": number("hw.logicalcpu")}
+    if (number("hw.nperflevels") or 0) >= 2:  # Apple silicon: performance and efficiency cores
+        cpu["perf_cores"] = number("hw.perflevel0.physicalcpu")
+        cpu["eff_cores"] = number("hw.perflevel1.physicalcpu")
+    cpu["max_hz"], cpu["eff_max_hz"] = mac_core_clocks()
+    if not cpu["max_hz"]:  # Intel Macs report their base clock
+        cpu["base_hz"] = number("hw.cpufrequency_max") or number("hw.cpufrequency")
+    return cpu
+
+
+def mac_core_clocks():
+    """Top clock speeds in Hz of Apple silicon's (performance, efficiency) cores, or Nones.
+
+    macOS has no call for them, but its power manager keeps each kind of core's speed steps in the
+    I/O registry, as (frequency, voltage) pairs of 32-bit numbers: voltage-states5-sram for the
+    performance cores, voltage-states1-sram for the efficiency cores. Older chips count in Hz, the M4 in kHz.
+    """
+    entries = mac_plist("/usr/sbin/ioreg", "-a", "-r", "-d", "1", "-n", "pmgr")
+    entry = entries[0] if isinstance(entries, list) and entries else {}
+
+    def top(key):
+        data = entry.get(key)
+        if not isinstance(data, bytes) or len(data) < 8:
+            return None
+        hz = max(freq for freq, _volts in struct.iter_unpack("<II", data[:len(data) // 8 * 8]))
+        hz = hz * 1000 if hz < 100_000_000 else hz
+        return hz if 5e8 <= hz <= 8e9 else None
+    return top("voltage-states5-sram"), top("voltage-states1-sram")
+
+
+def _size_in(text):
+    m = re.search(r"(\d+)\s*x\s*(\d+)", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def mac_graphics(sp):
+    """(GPUs, displays), from system_profiler and the displays' own EDIDs."""
+    gpus, displays = [], []
+    for g in sp.get("SPDisplaysDataType", []):
+        metal = re.search(r"metal(\d+)", g.get("spdisplays_mtlgpufamilysupport", ""))
+        gpus.append({"name": g.get("sppci_model") or g.get("_name"), "cores": _int(g.get("sppci_cores")),
+                     "vram_text": g.get("spdisplays_vram") or g.get("spdisplays_vram_shared"),
+                     "metal": metal and f"Metal {metal.group(1)}"})
+        displays += [mac_display(d) for d in g.get("spdisplays_ndrvs", [])]
+    # system_profiler leaves out the screens' sizes and top refresh rates: their EDIDs have them
+    nodes = mac_plist("/usr/sbin/ioreg", "-a", "-r", "-d", "1", "-c", "IOPortTransportStateDisplayPort")
+    edids = [parse_edid(n["EDID"]) for n in (nodes if isinstance(nodes, list) else [])
+             if isinstance(n, dict) and isinstance(n.get("EDID"), bytes)]
+    external = [d for d in displays if not d["builtin"]]
+    for d in external:
+        edid = next((e for e in edids if e.get("name") and e["name"] == d["name"]), None)
+        if edid is None and len(external) == 1 and len(edids) == 1:
+            edid = edids[0]
+        if edid:
+            d.update({k: v for k, v in edid.items() if k in ("native", "max_hz", "mm") or not d.get(k)})
+    for d in displays:  # macOS's mode is the size things look on the screen, in points
+        if d["mode"] and d["mode"] != d["native"]:
+            d["looks_like"] = d["mode"]
+    return gpus, displays
+
+
+def mac_display(d):
+    builtin = d.get("spdisplays_connection_type") == "spdisplays_internal" or d.get("_name") == "Color LCD"
+    mode = d.get("_spdisplays_resolution") or d.get("spdisplays_resolution") or ""  # "1512 x 982 @ 120.00Hz"
+    panel = d.get("spdisplays_pixelresolution", "").replace("spdisplays_", "")  # "3456x2234Retina", "1080p"
+    native = _size_in(panel) or NAMED_RESOLUTIONS.get(panel.lower()) or _size_in(mode)
+    hz = re.search(r"@\s*([\d.]+)\s*Hz", mode)
+    display = {"name": d.get("_name"), "native": native, "mode": _size_in(mode), "hz": hz and float(hz.group(1)),
+               "builtin": builtin, "main": d.get("spdisplays_main") == "spdisplays_yes"}
+    try:
+        display["maker"] = edid_maker(int(d["_spdisplays_display-vendor-id"], 16))
+    except (KeyError, TypeError, ValueError):
+        pass
+    kind = d.get("spdisplays_display_type", "")  # e.g. "spdisplays_built-in-liquid-retina-xdr"
+    if builtin:
+        words = kind.replace("spdisplays_", "").replace("built-in", "").split("-")
+        kind = " ".join(w.upper() if w in ("xdr", "hdr", "lcd", "led") else w.capitalize() for w in words if w)
+        display["name"] = f"Built-in {kind} display" if kind else "Built-in display"
+    return display
+
+
+def mac_memory(sp, chip):
+    mem = {"total": mac_sysctl("hw.memsize", ctypes.c_uint64()).value}
+    slots = []
+    for item in sp.get("SPMemoryDataType", []):
+        if item.get("dimm_type"):  # Apple silicon: one entry for the memory in the chip
+            mem.update(type=item["dimm_type"], makers=[m for m in [_maker(item.get("dimm_manufacturer"))] if m])
+        slots += item.get("_items", [])  # Intel Macs: one per slot, "Empty" or "8 GB"
+    modules = [s for s in slots if re.match(r"[\d.]+ [MGT]B", s.get("dimm_size", ""))]
+    if modules:
+        def size(text):
+            number, unit = text.split()[:2]
+            return int(float(number) * 1024 ** {"MB": 2, "GB": 3, "TB": 4}[unit])
+        speeds = [re.match(r"\d+", s.get("dimm_speed", "")) for s in modules]  # "2667 MHz", meaning MT/s
+        mem.update(modules=[size(s["dimm_size"]) for s in modules], slots=len(slots),
+                   type="/".join(dict.fromkeys(s["dimm_type"] for s in modules if s.get("dimm_type"))) or None,
+                   makers=list(dict.fromkeys(m for m in (_maker(s.get("dimm_manufacturer")) for s in modules) if m)),
+                   speed=max((int(m.group()) for m in speeds if m), default=None))
+    rated = APPLE_MEMORY.get((chip or "").removeprefix("Apple "))
+    if rated and not mem.get("speed"):
+        mem["type"], mem["speed"] = rated
+        mem["speed_note"] = f"Apple's rating for the {chip.removeprefix('Apple ')}: macOS doesn't report the speed"
+    return mem
+
+
+def mac_disks():
+    disks = []
+    for name in mac_plist("/usr/sbin/diskutil", "list", "-plist", "physical").get("WholeDisks", []):
+        info = mac_plist("/usr/sbin/diskutil", "info", "-plist", name)
+        bus = info.get("BusProtocol")
+        if not info or bus == "Disk Image":
+            continue
+        kind = "SSD" if info.get("SolidState") else "USB drive" if bus == "USB" else "hard disk"
+        disks.append({"model": info.get("MediaName") or name, "size": info.get("TotalSize") or info.get("Size"),
+                      "kind": kind, "link": bus, "internal": info.get("Internal")})
+    return disks
+
+
+def mac_ethernet(sp):
+    ports = []
+    for e in sp.get("SPEthernetDataType", []):
+        iface = e.get("spethernet_BSD_Device_Name") or e.get("spethernet_bsd_device_name")
+        top = re.search(r"(\d+)\s*(g?)", (e.get("spethernet_max_link_speed") or "").lower().replace("ethernet_speed_", ""))
+        text = _run("/sbin/ifconfig", iface) if iface else ""
+        connected = "status: active" in text
+        now = re.search(r"media:.*?\((\d+)(G?)base", text, re.I)  # "media: autoselect (1000baseT <full-duplex>)"
+        ports.append({"iface": iface, "name": e.get("_name"), "connected": connected,
+                      "max": top and int(top.group(1)) * (1000 if top.group(2) else 1),
+                      "speed": now and connected and int(now.group(1)) * (1000 if now.group(2) else 1),
+                      "half_duplex": connected and "half-duplex" in text})
+    return ports
+
+
+def mac_wifi():
+    adapters = []
+    for group in mac_profile("SPAirPortDataType").get("SPAirPortDataType", []):
+        for iface in group.get("spairport_airport_interfaces", []):
+            modes = iface.get("spairport_supported_phymodes")  # "802.11 a/b/g/n/ac/ax"
+            if not modes:  # AirDrop's interface and the like
+                continue
+            channels = " ".join(map(str, iface.get("spairport_supported_channels", [])))  # "149 (5GHz)"
+            w = {"iface": iface.get("_name"), "standards": re.findall(r"[a-z]+", modes.split("802.11", 1)[-1]),
+                 "bands": [band for band, mark in (("2.4", "2GHz"), ("5", "5GHz"), ("6", "6GHz")) if mark in channels]}
+            maker = re.search(r"\(0x([0-9A-Fa-f]{4})", iface.get("spairport_wireless_card_type", ""))
+            w["name"] = maker and {"14e4": "Broadcom", "106b": "Apple"}.get(maker.group(1).lower())
+            status = iface.get("spairport_status_information", "")
+            w["off"], w["connected"] = status.endswith("_off"), status.endswith("_connected")
+            now = iface.get("spairport_current_network_information") or {}
+            if w["connected"] and now:
+                band = re.search(r"\(([\d.]+)GHz", str(now.get("spairport_network_channel", "")))
+                w["link"] = {"standard": now.get("spairport_network_phymode"), "rate": now.get("spairport_network_rate"),
+                             "band": band and {"2": "2.4"}.get(band.group(1), band.group(1))}
+            adapters.append(w)
+    return adapters
+
+
+def mac_specs():
+    sp = mac_profile("SPHardwareDataType", "SPMemoryDataType", "SPDisplaysDataType", "SPEthernetDataType")
+    hw = (sp.get("SPHardwareDataType") or [{}])[0]
+    cpu = _safe("processor", mac_cpu, {})
+    gpus, displays = _safe("graphics", lambda: mac_graphics(sp), ([], []))
+    return {"computer": {"model": hw.get("machine_name"), "model_id": hw.get("machine_model"),
+                         "os": read_os_name(), "arch": platform.machine()},
+            "cpu": cpu, "gpus": gpus, "displays": displays,
+            "memory": _safe("memory", lambda: mac_memory(sp, hw.get("chip_type") or cpu.get("model")), {}),
+            "disks": _safe("disks", mac_disks, []), "ethernet": _safe("Ethernet ports", lambda: mac_ethernet(sp), []),
+            "wifi": None}  # still to come: system_profiler takes seconds over Wi-Fi
+
+
+def gather_specs(partial=None):
+    """Everything for the Specs page. On macOS the Wi-Fi details take seconds, so partial(specs) gets
+    the rest first."""
+    if not IS_MAC:
+        return linux_specs()
+    specs = mac_specs()
+    if partial:
+        partial(dict(specs))
+    specs["wifi"] = _safe("Wi-Fi", mac_wifi, [])
+    return specs
+
+
+# ---------------------------------------------------------------- specs as text
+def spec_title(s):
+    return (s.get("computer") or {}).get("model") or "This computer"
+
+
+def spec_subtitle(s):
+    c = s.get("computer") or {}
+    return "  ·  ".join(filter(None, (c.get("model_id"), c.get("os"), c.get("kernel"), c.get("arch"))))
+
+
+def spec_sections(s):
+    """The specs as (title, rows); each row is (label, value, note or None). The page puts the first
+    three, what does the work, in its left column, and the rest, what it connects to, in the right."""
+    return [("Processor", _cpu_rows(s.get("cpu") or {})), ("Memory", _memory_rows(s.get("memory") or {})),
+            ("Graphics", _gpu_rows(s.get("gpus") or [])), ("Displays", _display_rows(s.get("displays") or [])),
+            ("Storage", _disk_rows(s)), ("Network", _network_rows(s))]
+
+
+def _notes(*parts):
+    return " · ".join(p for p in parts if p) or None
+
+
+def _cpu_rows(cpu):
+    cores, threads = cpu.get("cores"), cpu.get("threads")
+    count = _notes(cores and f"{cores} cores", threads and threads != cores and f"{threads} threads")
+    kinds = cpu.get("perf_cores") and cpu.get("eff_cores") and \
+        f"{cpu['perf_cores']} performance and {cpu['eff_cores']} efficiency cores"
+    top, base, eff = cpu.get("max_hz"), cpu.get("base_hz"), cpu.get("eff_max_hz")
+    if top:
+        speed = (f"Up to {format_ghz(top)}", _notes(eff and f"Efficiency cores up to {format_ghz(eff)}",
+                                                    base and base < top * 0.97 and f"Base {format_ghz(base)}"))
+    else:
+        speed = (format_ghz(base), "Base speed") if base else (NA, None)
+    return [("Model", cpu.get("model") or NA, None),
+            ("Cores", count or NA, _notes(kinds, cpu.get("sockets") and f"{cpu['sockets']} processors")),
+            ("Speed", *speed)]
+
+
+def _gpu_rows(gpus):
+    rows = []
+    for i, g in enumerate(gpus):
+        memory = format_size(g["vram"], 1024) if g.get("vram") else g.get("vram_text")
+        rows.append(("Model" if len(gpus) == 1 else f"GPU {i + 1}", g.get("name") or NA,
+                     _notes(g.get("cores") and f"{g['cores']} cores", g.get("metal"),
+                            memory and f"{memory} video memory", g.get("driver") and f"{g['driver']} driver")))
+    return rows or [("Model", NA, None)]
+
+
+def _memory_rows(mem):
+    modules, slots = mem.get("modules") or [], mem.get("slots")
+    if modules and len(set(modules)) == 1:
+        layout = f"{len(modules)} × {format_size(modules[0], 1024)}"
+    else:
+        layout = " + ".join(format_size(m, 1024) for m in modules)
+    if layout and slots and slots >= len(modules):
+        layout += f" in {len(modules)} of {slots} slots"
+    speed, running = mem.get("speed"), mem.get("running")
+    makers = mem.get("makers")
+    return [("Installed", format_size(mem["total"], 1024) if mem.get("total") else NA, layout or None),
+            ("Type", mem.get("type") or NA, _notes(makers and f"Made by {join_and(makers)}", mem.get("form"))),
+            ("Speed", f"{speed} MT/s" if speed else NA,
+             f"Running at {running} MT/s" if speed and running and running < speed
+             else mem.get("speed_note") if speed else mem.get("why"))]
+
+
+def _disk_rows(s):
+    rows = []
+    for d in s.get("disks") or []:
+        where = None if d.get("internal") is None or d.get("kind") in ("USB drive", "virtual disk") \
+            else "Internal" if d["internal"] else "External"
+        rows.append((d.get("model") or "Disk", " ".join(filter(None, (d.get("size") and format_size(d["size"]),
+                                                                     d.get("kind")))) or NA,
+                     _notes(where, d.get("link"), d.get("max_bps") and f"up to {format_size(d['max_bps'])}/s")))
+    if s.get("disk_speed"):
+        read, write = s["disk_speed"]
+        rows.append(("Speed test", f"Read {format_size(read)}/s · Write {format_size(write)}/s",
+                     "Measured on the disk with your home folder"))
+    return rows or [("Disks", NA, None)]
+
+
+def display_name(d, count):
+    if d.get("builtin"):
+        name = d.get("name") if (d.get("name") or "").startswith("Built-in") else "Built-in display"
+        return name
+    name, maker = d.get("name"), d.get("maker")
+    if name and maker and not name.lower().startswith(maker.lower()):
+        return f"{maker} {name}"
+    return name or maker or d.get("connector") or ("Display" if count == 1 else "Another display")
+
+
+def _display_rows(displays):
+    rows = []
+    for d in displays:
+        res, hz, top = d.get("current") or d.get("native"), d.get("hz"), d.get("max_hz")
+        inches = d.get("mm") and math.hypot(*d["mm"]) / 25.4
+        rows.append((display_name(d, len(displays)),
+                     (format_res(res) + (f" at {hz:.0f} Hz" if hz else "")) if res else NA,
+                     _notes(d.get("current") and d.get("native") and d["current"] != d["native"]
+                            and f"Native {format_res(d['native'])}",
+                            d.get("looks_like") and f"Looks like {format_res(d['looks_like'])}",
+                            top and (not hz or top > hz + 1) and f"Up to {top:.0f} Hz",
+                            inches and f"{inches:.1f}".rstrip("0").rstrip(".") + "-inch",
+                            d.get("builtin") and d.get("name") and not d["name"].startswith("Built-in")
+                            and " ".join(filter(None, (d.get("maker"), d["name"]))),
+                            d.get("main") and len(displays) > 1 and "Main display")))
+    return rows or [("Displays", "None connected", None)]
+
+
+def _network_rows(s):
+    rows, wifi, ports = [], s.get("wifi"), s.get("ethernet") or []
+    if wifi is None:
+        rows.append(("Wi-Fi", "Reading…", None))
+    for w in wifi or []:
+        standards = [x for x in WIFI_STANDARDS if x in w.get("standards", [])]
+        generation = w.get("generation") or wifi_generation(standards, w.get("bands", []))
+        link = w.get("link") or {}
+        now = " ".join(filter(None, (link.get("standard"), link.get("band") and f"on {link['band']} GHz",
+                                     link.get("rate") and f"at {format_mbps(link['rate'])}")))
+        rows.append(("Wi-Fi" if len(wifi) == 1 else f"Wi-Fi ({w.get('iface')})",
+                     _notes(generation, standards and "802.11 " + "/".join(standards)) or NA,
+                     _notes(not standards and w.get("no_iw") and "Install iw to see the standards it supports",
+                            w.get("bands") and f"{join_and(w['bands'])} GHz", w.get("name"),
+                            f"Connected with {now}" if now else "Off" if w.get("off")
+                            else "Connected" if w.get("connected") else "Not connected")))
+    if wifi == []:
+        rows.append(("Wi-Fi", "None found", None))
+    for p in ports:
+        top, now = p.get("max"), p.get("speed")
+        rows.append(("Ethernet" if len(ports) == 1 else f"Ethernet ({p.get('iface')})",
+                     f"Up to {format_mbps(top)}" if top else format_mbps(now) if now else NA,
+                     _notes(p.get("name"), ("Connected" + (f" at {format_mbps(now)}" if now else "")
+                                            + (", half duplex" if p.get("half_duplex") else ""))
+                            if p.get("connected") else "Not connected")))
+    if not ports:
+        rows.append(("Ethernet", "None found", None))
+    return rows
+
+
+def specs_text(s):
+    """The specs as plain text, for the clipboard and `pulse.py --specs`."""
+    lines = [spec_title(s), spec_subtitle(s).replace("  ·  ", " · ")]
+    for title, rows in spec_sections(s):
+        lines += ["", title]
+        lines += [f"  {label}: {value}" + (f" ({note})" if note else "") for label, value, note in rows]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- disk speed test
+F_NOCACHE, F_FULLFSYNC = 48, 51  # <sys/fcntl.h>: macOS's switches for uncached I/O and a flush to the disk
+
+
+def speed_test_folder():
+    """A folder on the disk with the user's files, for the speed test's file."""
+    folder = os.path.expanduser("~/Library/Caches") if IS_MAC else \
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return folder if os.path.isdir(folder) else os.path.expanduser("~")
+
+
+def disk_speed_test(folder, size=2 << 30, seconds=4.0):
+    """(read, write) speeds in bytes/s of the disk that holds folder, measured with a temporary file.
+
+    The file skips the system's cache (F_NOCACHE on macOS, O_DIRECT on Linux, or else it is dropped
+    from the cache before reading), so the speeds are the disk's own, not memory's. On a slow disk each
+    half stops after about `seconds`. The file is always deleted.
+    """
+    free = shutil.disk_usage(folder).free
+    if free < 4 * size:
+        size = free // 8 // (8 << 20) * (8 << 20)
+        if size < 64 << 20:
+            raise OSError("There isn't enough free space for a speed test")
+    block = mmap.mmap(-1, 8 << 20)  # page-aligned, as O_DIRECT needs
+    block.write(os.urandom(len(block)))  # random: some drives compress or skip repeated data
+    path = os.path.join(folder, f".pulse-speed-test-{os.getpid()}")
+    direct = getattr(os, "O_DIRECT", 0)
+    try:
+        try:
+            written, write_time = _write_test(path, block, size, seconds, direct)
+        except OSError:  # file systems without O_DIRECT, such as tmpfs
+            direct = 0
+            written, write_time = _write_test(path, block, size, seconds, 0)
+        fd = os.open(path, os.O_RDONLY | direct)
+        with open(fd, "rb", buffering=0) as f:
+            if IS_MAC:
+                fcntl.fcntl(fd, F_NOCACHE, 1)
+            elif not direct:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            start, done = time.monotonic(), 0
+            while done < written and time.monotonic() - start < seconds:
+                n = f.readinto(block)
+                if not n:
+                    break
+                done += n
+            read_time = time.monotonic() - start
+    finally:
+        block.close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return done / max(read_time, 1e-6), written / max(write_time, 1e-6)
+
+
+def _write_test(path, block, size, seconds, direct):
+    """Write block over and over to path, then flush it to the disk: (bytes written, seconds taken)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | direct, 0o600)
+    try:
+        if IS_MAC:
+            fcntl.fcntl(fd, F_NOCACHE, 1)
+        start, written = time.monotonic(), 0
+        while written < size and time.monotonic() - start < seconds:
+            written += os.write(fd, block)
+        if IS_MAC:
+            fcntl.fcntl(fd, F_FULLFSYNC)  # macOS's fsync leaves the data in the drive's cache
+        else:
+            os.fsync(fd)
+        return written, time.monotonic() - start
+    finally:
+        os.close(fd)
+
+
 # ---------------------------------------------------------------- widgets
 class CpuGraph(Gtk.DrawingArea):
     def __init__(self):
@@ -635,6 +1714,9 @@ window.pulse.dark {
 
 /* dimmed text stays readable on the glass */
 .pulse .dim-label, .pulse .dimmed, .pulse row label.subtitle { opacity: 0.75; }
+/* the Specs page's rows: a small dimmed label above a value in full colour */
+.pulse row.property label.title { opacity: 0.75; }
+.pulse row.property label.subtitle { opacity: 1; }
 
 /* level bars: a rounded see-through trough, and a fill that glows from cool to hot */
 .pulse levelbar block { min-height: 8px; border-radius: 99px; }
@@ -665,6 +1747,203 @@ window.pulse.dark {
 """
 
 
+def spec_row(label, value, note=None):
+    """A row of the Specs page: a small label above its value, and a note under the value if there is one."""
+    row = Adw.ActionRow(title=GLib.markup_escape_text(label), subtitle=_row_text(value, note),
+                        subtitle_selectable=True)
+    row.add_css_class("property")
+    return row
+
+
+def _row_text(value, note):
+    text = GLib.markup_escape_text(value)
+    return text + (f"\n<span size='small' alpha='75%'>{GLib.markup_escape_text(note)}</span>" if note else "")
+
+
+def merge_gdk_monitors(displays):
+    """The displays, with what only the window system knows filled in: on Linux the mode in use and
+    the screens no EDID told about (some drivers keep them), and the screen's size if still missing.
+    Returns new dicts: runs on GTK's thread, with displays from the reading thread."""
+    display = Gdk.Display.get_default()
+    monitors = display.get_monitors() if display else None
+    left = [monitors.get_item(i) for i in range(monitors.get_n_items())] if monitors else []
+    out = [dict(d) for d in displays]
+
+    def port(name):  # Wayland names connectors as the kernel does; X11 says "HDMI-1" for "HDMI-A-1"
+        return re.sub(r"^HDMI-A-", "HDMI-", name or "")
+
+    def same_size(d, m):
+        return d.get("mm") and abs(d["mm"][0] - m.get_width_mm()) <= 10 and abs(d["mm"][1] - m.get_height_mm()) <= 10
+    pairs = []
+    for test in (lambda d, m: d.get("connector") and port(m.get_connector()) == port(d["connector"]),
+                 lambda d, m: d.get("name") and m.get_model() == d["name"], same_size):
+        for d in out:
+            found = [m for m in left if test(d, m)] if all(d is not p[0] for p in pairs) else []
+            if len(found) == 1:
+                left.remove(found[0])
+                pairs.append((d, found[0]))
+    unpaired = [d for d in out if all(d is not p[0] for p in pairs)]
+    if len(unpaired) == 1 and len(left) == 1:  # the last one of each: they must be the same screen
+        pairs.append((unpaired[0], left.pop()))
+    for d, m in pairs:
+        geo = m.get_geometry()
+        scale = m.get_scale() if hasattr(m, "get_scale") else m.get_scale_factor()
+        if not IS_MAC:  # system_profiler already said, and macOS's GDK counts in points
+            d["current"] = (round(geo.width * scale), round(geo.height * scale))
+            if abs(scale - 1) > 0.01:
+                d["looks_like"] = (geo.width, geo.height)
+            rate = m.get_refresh_rate()  # mHz on Linux
+            if rate:
+                d["hz"] = rate / 1000
+        if not d.get("mm") and min(m.get_width_mm(), m.get_height_mm()) >= 50:
+            d["mm"] = (m.get_width_mm(), m.get_height_mm())
+    if not IS_MAC and not displays:  # the kernel described none (some drivers don't): GTK's screens then
+        for m in left:
+            geo, scale = m.get_geometry(), m.get_scale() if hasattr(m, "get_scale") else m.get_scale_factor()
+            out.append({"name": m.get_model(), "maker": m.get_manufacturer(), "connector": m.get_connector(),
+                        "current": (round(geo.width * scale), round(geo.height * scale)),
+                        "hz": m.get_refresh_rate() / 1000 or None,
+                        "mm": (m.get_width_mm(), m.get_height_mm()) if min(m.get_width_mm(), m.get_height_mm()) >= 50
+                        else None})
+    return out
+
+
+class SpecsPage(Adw.BreakpointBin):
+    """The Specs page: what the computer is made of, read in the background the first time it shows."""
+
+    def __init__(self, toasts):
+        super().__init__(width_request=360, height_request=200)  # a breakpoint bin needs its smallest size
+        self.toasts = toasts
+        self.specs = None  # as shown, with the window system's display details
+        self.reading = False
+        self.disk_speed = None
+        self.scroller = Gtk.ScrolledWindow(vexpand=True)
+        self.set_child(self.scroller)
+        clamp = Adw.Clamp(maximum_size=1100, tightening_threshold=800)  # wider than Live: two columns
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                            margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        clamp.set_child(self.root)
+        self.scroller.set_child(clamp)
+
+        hero = Gtk.Box(spacing=6)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        self.title = Gtk.Label(label="This computer", xalign=0, wrap=True)
+        self.title.add_css_class("title-2")
+        self.subtitle = Gtk.Label(label="Reading its hardware…", xalign=0, wrap=True)
+        self.subtitle.add_css_class("dim-label")
+        text.append(self.title)
+        text.append(self.subtitle)
+        hero.append(text)
+        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Read again",
+                                      valign=Gtk.Align.CENTER)
+        self.refresh_btn.add_css_class("flat")
+        self.refresh_btn.connect("clicked", lambda *_: self.load(again=True))
+        self.copy_btn = Gtk.Button(child=Adw.ButtonContent(icon_name="edit-copy-symbolic", label="Copy"),
+                                   tooltip_text="Copy every spec as text", valign=Gtk.Align.CENTER,
+                                   sensitive=False)
+        self.copy_btn.connect("clicked", self._copy)
+        hero.append(self.refresh_btn)
+        hero.append(self.copy_btn)
+        self.root.append(hero)
+        # the sections in two columns side by side, or the second under the first when the page is narrow
+        self.columns = Gtk.Box(spacing=18, homogeneous=True)
+        self.halves = [Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18) for _ in range(2)]
+        for half in self.halves:
+            self.columns.append(half)
+        self.root.append(self.columns)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 700sp"))
+        narrow.add_setter(self.columns, "orientation", Gtk.Orientation.VERTICAL)
+        narrow.add_setter(self.columns, "homogeneous", False)  # or the first half gets the second's height
+        self.add_breakpoint(narrow)
+        self.storage = None
+
+        # the speed test's row: it moves into each new Storage group
+        self.speed_row = Adw.ActionRow(title="Speed test", subtitle_selectable=True)
+        self.speed_row.add_css_class("property")
+        self.speed_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER,
+                                    tooltip_text="Writes a 2 GB file, reads it back, then deletes it")
+        self.speed_btn.connect("clicked", self._test_speed)
+        self.speed_row.add_suffix(self.speed_btn)
+        self._show_speed(None, None)
+
+    def load(self, again=False):
+        if self.reading or (self.specs and not again):
+            return
+        self.reading = True
+        self.refresh_btn.set_sensitive(False)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            specs = gather_specs(lambda part: GLib.idle_add(self._show, part, False))
+        except Exception as e:  # never leave the page reading forever
+            print("Pulse specs error:", e, file=sys.stderr)
+            specs = {}
+        GLib.idle_add(self._show, specs, True)
+
+    def _show(self, specs, done):
+        displays = specs.get("displays") or []
+        specs = dict(specs, displays=_safe("screens' modes", lambda: merge_gdk_monitors(displays), displays))
+        if done:
+            self.reading = False
+            self.refresh_btn.set_sensitive(True)
+        self.specs = specs
+        self.title.set_label(spec_title(specs))
+        self.subtitle.set_label(spec_subtitle(specs))
+        self.copy_btn.set_sensitive(True)
+        adjustment = self.scroller.get_vadjustment()
+        scroll = adjustment.get_value()
+        if self.storage:
+            self.storage.remove(self.speed_row)
+        for half in self.halves:
+            while half.get_first_child():
+                half.remove(half.get_first_child())
+        sections = spec_sections(specs)
+        for i, (title, rows) in enumerate(sections):
+            group = Adw.PreferencesGroup(title=title)
+            group.add_css_class("glass-list")
+            for label, value, note in rows:
+                group.add(spec_row(label, value, note))
+            if title == "Storage":
+                group.add(self.speed_row)
+                self.storage = group
+            self.halves[0 if i < (len(sections) + 1) // 2 else 1].append(group)
+        GLib.idle_add(adjustment.set_value, scroll)  # once the new rows have their sizes
+        return False
+
+    def _copy(self, *_):
+        self.get_clipboard().set(specs_text(dict(self.specs, disk_speed=self.disk_speed)))
+        self.toasts.add_toast(Adw.Toast(title="Specs copied", timeout=2))
+
+    def _test_speed(self, btn):
+        btn.set_sensitive(False)
+        btn.set_label("Testing…")
+        self.speed_row.set_subtitle(_row_text("Testing…", "Writing and reading a 2 GB file"))
+        threading.Thread(target=self._speed_worker, daemon=True).start()
+
+    def _speed_worker(self):
+        try:
+            result, error = disk_speed_test(speed_test_folder()), None
+        except Exception as e:  # always give the button back
+            result, error = None, getattr(e, "strerror", None) or str(e)
+        GLib.idle_add(self._show_speed, result, error)
+
+    def _show_speed(self, result, error):
+        if result:
+            self.disk_speed = result
+            read, write = result
+            self.speed_row.set_subtitle(_row_text(f"Read {format_size(read)}/s · Write {format_size(write)}/s",
+                                                  "Measured on the disk with your home folder"))
+        elif error:
+            self.speed_row.set_subtitle(_row_text("Couldn't test", error))
+        else:
+            self.speed_row.set_subtitle(_row_text("Not measured yet", "Writes and reads a 2 GB file on the disk "
+                                                  "with your home folder, then deletes it"))
+        self.speed_btn.set_sensitive(True)
+        self.speed_btn.set_label("Test again" if self.disk_speed else "Test")
+        return False
+
+
 # ---------------------------------------------------------------- main window
 class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
@@ -686,6 +1965,9 @@ class PulseWindow(Adw.ApplicationWindow):
         about_btn = Gtk.Button(icon_name="help-about-symbolic", tooltip_text="About")
         about_btn.connect("clicked", self._show_about)
         header.pack_end(about_btn)
+        # two pages: Live, the monitor, and Specs, what the computer is made of
+        self.stack = Adw.ViewStack()
+        header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
         toolbar.add_top_bar(header)
 
         scroller = Gtk.ScrolledWindow(vexpand=True)
@@ -694,7 +1976,12 @@ class PulseWindow(Adw.ApplicationWindow):
                        margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
         clamp.set_child(root)
         scroller.set_child(clamp)
-        toolbar.set_content(scroller)
+        self.stack.add_titled_with_icon(scroller, "live", "Live", "power-profile-performance-symbolic")
+        toasts = Adw.ToastOverlay(child=self.stack)
+        self.specs_page = SpecsPage(toasts)
+        self.stack.add_titled_with_icon(self.specs_page, "specs", "Specs", "computer-symbolic")
+        self.stack.connect("notify::visible-child-name", self._on_page)
+        toolbar.set_content(toasts)
         self.set_content(toolbar)
 
         # --- hero line: hostname / os / uptime
@@ -801,6 +2088,12 @@ class PulseWindow(Adw.ApplicationWindow):
                 self.add_css_class(cls)
             else:
                 self.remove_css_class(cls)
+
+    def _on_page(self, stack, _pspec):
+        specs = stack.get_visible_child_name() == "specs"
+        self.pause_btn.set_visible(not specs)  # pausing is for the live numbers
+        if specs:
+            self.specs_page.load()
 
     def _on_pause(self, btn):
         self.paused = btn.get_active()
@@ -920,7 +2213,7 @@ class PulseWindow(Adw.ApplicationWindow):
         about = Adw.AboutDialog(
             application_name="Pulse",
             application_icon=APP_ICON,
-            version="1.0",
+            version="1.1",
             comments="A friendly live view of what your computer is doing.",
             license_type=Gtk.License.MIT_X11,
         )
@@ -965,4 +2258,7 @@ class PulseApp(Adw.Application):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--specs"]:  # the Specs page as text, in the terminal
+        print(specs_text(gather_specs()), end="")
+        sys.exit(0)
     sys.exit(PulseApp().run(sys.argv))
