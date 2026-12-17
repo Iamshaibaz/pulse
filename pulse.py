@@ -37,6 +37,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Gtk, Adw, GLib, Gdk  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
+VERSION = "1.1"  # install.sh reads it from here for the Mac app
 REFRESH_MS = 1000
 HISTORY = 60  # seconds of CPU history in the graph
 IS_MAC = sys.platform == "darwin"
@@ -2213,7 +2214,7 @@ class PulseWindow(Adw.ApplicationWindow):
         about = Adw.AboutDialog(
             application_name="Pulse",
             application_icon=APP_ICON,
-            version="1.1",
+            version=VERSION,
             comments="A friendly live view of what your computer is doing.",
             license_type=Gtk.License.MIT_X11,
         )
