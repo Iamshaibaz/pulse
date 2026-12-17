@@ -30,6 +30,9 @@ APP_ID = "io.github.pulse.Monitor"
 REFRESH_MS = 1000
 HISTORY = 60  # seconds of CPU history in the graph
 IS_MAC = sys.platform == "darwin"
+ICON_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons")
+# pulse.py also works copied on its own; then it uses the desktop's generic monitor icon
+APP_ICON = APP_ID if os.path.exists(os.path.join(ICON_DIR, APP_ID + ".svg")) else "utilities-system-monitor"
 
 
 # ---------------------------------------------------------------- data readers
@@ -916,12 +919,30 @@ class PulseWindow(Adw.ApplicationWindow):
     def _show_about(self, *_):
         about = Adw.AboutDialog(
             application_name="Pulse",
-            application_icon="utilities-system-monitor",
+            application_icon=APP_ICON,
             version="1.0",
             comments="A friendly live view of what your computer is doing.",
             license_type=Gtk.License.MIT_X11,
         )
         about.present(self)
+
+
+def set_dock_icon(path):
+    """Show Pulse's icon in the macOS Dock, where Python's own would be (GTK has no call for it)."""
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
+
+    def send(target, selector, *args):
+        kinds = [ctypes.c_void_p] * (2 + len(args))
+        call = ctypes.CFUNCTYPE(ctypes.c_void_p, *kinds)(("objc_msgSend", objc))
+        return call(target, objc.sel_registerName(selector), *args)
+
+    name = send(objc.objc_getClass(b"NSString"), b"stringWithUTF8String:", os.fsencode(path))
+    image = send(send(objc.objc_getClass(b"NSImage"), b"alloc"), b"initWithContentsOfFile:", name)
+    if image:
+        send(send(objc.objc_getClass(b"NSApplication"), b"sharedApplication"),
+             b"setApplicationIconImage:", image)
 
 
 class PulseApp(Adw.Application):
@@ -932,8 +953,13 @@ class PulseApp(Adw.Application):
     def _on_activate(self, app):
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS)
+        display = Gdk.Display.get_default()
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.IconTheme.get_for_display(display).add_search_path(ICON_DIR)
+        Gtk.Window.set_default_icon_name(APP_ICON)
+        if IS_MAC:
+            set_dock_icon(os.path.join(ICON_DIR, "Pulse.icns"))
         win = self.props.active_window or PulseWindow(self)
         win.present()
 

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="408" height="128" viewBox="0 0 408 128" role="img" aria-label="Pulse">
+  <defs>
+    <linearGradient id="tile" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8a5cff"/>
+      <stop offset="0.5" stop-color="#5b6cff"/>
+      <stop offset="1" stop-color="#2fc3f3"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="12" x2="0" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="12" x2="0" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.65"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0.10"/>
+    </linearGradient>
+  </defs>
+  <rect x="10.5" y="13" width="107" height="107" rx="26.5" fill="#1d1a5c" fill-opacity="0.07"/>
+  <rect x="11.5" y="13" width="105" height="105" rx="25.5" fill="#1d1a5c" fill-opacity="0.13"/>
+  <rect x="12" y="12" width="104" height="104" rx="25" fill="url(#tile)"/>
+  <path d="M12 37 A25 25 0 0 1 37 12 H91 A25 25 0 0 1 116 37 V56 C84 71 44 71 12 56 Z" fill="url(#shine)"/>
+  <rect x="12.75" y="12.75" width="102.5" height="102.5" rx="24.25" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+  <path d="M28 68 H44 L57 40 L71 92 L82 68 H100" transform="translate(0 2)" fill="none" stroke="#1d1a5c" stroke-opacity="0.22" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M28 68 H44 L57 40 L71 92 L82 68 H100" fill="none" stroke="#fff" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M152 64 V108 M152 64 A22 22 0 1 1 196 64 A22 22 0 1 1 152 64 M216 42 V66 A20 20 0 0 0 256 66 V42 M256 66 V86 M278 22 V86 M330 48 C325 43.5 319 42 314 42 C306 42 300 46 300 52.5 C300 66 332 60 332 75 C332 82 325 86 316 86 C309 86 303 84 299 79.5 M351 64 H393 A21.5 22 0 1 0 386 80" fill="none" stroke="#1b1a3a" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

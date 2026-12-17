@@ -1,4 +1,9 @@
-# Pulse
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="icons/logo-dark.svg">
+    <img src="icons/logo.svg" alt="Pulse" height="96">
+  </picture>
+</h1>
 
 A lightweight live system monitor for Linux and macOS, built with GTK4 and libadwaita.
 
