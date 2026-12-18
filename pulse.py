@@ -43,7 +43,7 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Gtk, Adw, GLib, GObject, Gdk, Gio, Gsk, Pango  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
-VERSION = "1.2.0"  # install.sh reads it from here for the Mac app
+VERSION = "1.3.0"  # install.sh reads it from here for the Mac app
 REFRESH_MS = 1000
 HISTORY = 3600  # seconds of readings kept for the graphs: an hour
 GRAPH_RANGES = {60: "1 min", 600: "10 min", 3600: "1 hour"}  # what the graphs can show, in seconds
