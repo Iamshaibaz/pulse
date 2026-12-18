@@ -9,6 +9,7 @@ Its Specs page lists what the computer is made of; `pulse.py --specs` prints the
 import os
 import re
 import sys
+import csv
 import glob
 import gzip
 import json
@@ -18,12 +19,15 @@ import time
 import fcntl
 import ctypes
 import shutil
+import signal
 import socket
 import struct
 import platform
 import plistlib
+import itertools
 import threading
 import subprocess
+from collections import deque
 
 import gi
 
@@ -35,12 +39,14 @@ except ImportError:
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gsk", "4.0")
-from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Gsk  # noqa: E402
+gi.require_version("Pango", "1.0")
+from gi.repository import Gtk, Adw, GLib, GObject, Gdk, Gio, Gsk, Pango  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
-VERSION = "1.2.0"  # install.sh reads it from here for the Mac app
+VERSION = "1.3.0"  # install.sh reads it from here for the Mac app
 REFRESH_MS = 1000
-HISTORY = 60  # seconds of CPU history in the graph
+HISTORY = 3600  # seconds of readings kept for the graphs: an hour
+GRAPH_RANGES = {60: "1 min", 600: "10 min", 3600: "1 hour"}  # what the graphs can show, in seconds
 IS_MAC = sys.platform == "darwin"
 ICON_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons")
 # pulse.py also works copied on its own; then it uses the desktop's generic monitor icon
@@ -52,17 +58,69 @@ SETTINGS_FILE = os.path.join(GLib.get_user_config_dir(), APP_ID, "settings.json"
 
 # ---------------------------------------------------------------- data readers
 def read_cpu_times():
-    """Return list of (idle, total) for overall CPU then each core."""
+    """Clock ticks since boot, for all cores together and then each: [(idle, total, user, system, I/O wait,
+    steal)]. Idle includes I/O wait; user includes nice; system includes the time on interrupts."""
     out = []
     with open("/proc/stat") as f:
         for line in f:
             if not line.startswith("cpu"):
                 break
-            parts = line.split()
-            vals = list(map(int, parts[1:]))
-            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-            out.append((idle, sum(vals)))
+            user, nice, system, idle, iowait, irq, softirq, steal = ([int(v) for v in line.split()[1:9]] + [0] * 8)[:8]
+            # guest time is counted in user time already, so it isn't added again
+            out.append((idle + iowait, user + nice + system + idle + iowait + irq + softirq + steal,
+                        user + nice, system + irq + softirq, iowait, steal))
     return out
+
+
+_freq_files = []  # each core's cpufreq file, found once
+
+
+def read_cpu_clock():
+    """The cores' clock now, in Hz: (average, fastest), or None where Linux doesn't say (some virtual
+    machines)."""
+    if not _freq_files:
+        _freq_files.extend(glob.glob(f"{SYSFS}/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq") or [""])
+    khz = [k for k in (_int(_read(path)) for path in _freq_files if path) if k]
+    return (sum(khz) / len(khz) * 1000, max(khz) * 1000) if khz else None
+
+
+def read_core_kinds():
+    """For processors with two kinds of core, "P" (performance) or "E" (efficiency) for each CPU in
+    /proc/stat's order; otherwise None. Intel lists its hybrid processors' cores apart; ARM ones tell each
+    core's capacity, the smallest being the efficiency cores."""
+    base = f"{SYSFS}/devices/system/cpu"
+    online = sorted(_cpulist(_read(f"{base}/online")))  # /proc/stat lists these, in this order
+    perf = _cpulist(_read(f"{SYSFS}/devices/cpu_core/cpus"))
+    eff = _cpulist(_read(f"{SYSFS}/devices/cpu_atom/cpus"))
+    if perf and eff:
+        return ["P" if i in perf else "E" if i in eff else None for i in online]
+    caps = [_int(_read(f"{base}/cpu{i}/cpu_capacity")) for i in online]
+    if caps and all(caps) and len(set(caps)) > 1:
+        return ["E" if c == min(caps) else "P" for c in caps]
+    return None
+
+
+def read_smt():
+    """Whether cores run two threads each (Hyper-Threading, SMT)."""
+    siblings = _read(f"{SYSFS}/devices/system/cpu/cpu0/topology/thread_siblings_list") or ""
+    return "," in siblings or "-" in siblings
+
+
+def read_task_counts():
+    """(processes, threads) on the computer now."""
+    procs = sum(1 for d in os.listdir(PROCFS) if d.isdigit())
+    loadavg = (_read(f"{PROCFS}/loadavg") or "").split()  # "0.52 0.58 0.59 3/1012 12345"
+    threads = _int(loadavg[3].partition("/")[2]) if len(loadavg) > 3 else None
+    return procs, threads
+
+
+def read_load():
+    """How many tasks were running or waiting for a core, on average over the last 1, 5 and 15 minutes;
+    None where the system doesn't say."""
+    try:
+        return os.getloadavg()
+    except OSError:
+        return None
 
 
 def read_meminfo():
@@ -74,68 +132,318 @@ def read_meminfo():
     return info
 
 
-def read_net_bytes():
-    rx = tx = 0
-    with open("/proc/net/dev") as f:
+CACHE_NOTE = "Files kept in memory so they open faster, given back as soon as apps need the room"
+
+
+def memory_parts(mi):
+    """What memory holds, from read_meminfo's numbers: [(name, bytes, what it is)]; the rest is free.
+    The parts in use add up to the Memory card's "in use"."""
+    if "Wired" in mi:  # macOS: as Activity Monitor splits it
+        return [("App", mi["App"], "Memory apps are using"),
+                ("Wired", mi["Wired"], "Memory the system keeps for itself, which can't be compressed or swapped"),
+                ("Compressed", mi["Compressed"], "Memory apps haven't used lately, squeezed to make room"),
+                ("Cached files", mi["Cached files"], CACHE_NOTE)]
+    total, available = mi.get("MemTotal", 0), mi.get("MemAvailable", 0)
+    return [("In use", total - available, "Memory apps and the system are using"),
+            ("Cache", max(available - mi.get("MemFree", 0), 0), CACHE_NOTE)]
+
+
+def read_memory_pressure():
+    """How short of memory the computer is, as (value, explanation); None where the kernel doesn't say
+    (before Linux 4.20, or with pressure stall information turned off)."""
+    line = (_read(f"{PROCFS}/pressure/memory") or "").partition("\n")[0]  # "some avg10=0.00 avg60=0.00 …"
+    avg = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+    try:
+        ten, sixty = float(avg["avg10"]), float(avg.get("avg60", 0))
+    except (KeyError, ValueError):
+        return None
+    return (f"{ten:.0f}%", f"The share of time some app had to wait for memory: {ten:.1f}% over the last "
+                           f"10 seconds, {sixty:.1f}% over the last minute")
+
+
+def read_swap_bytes():
+    """Bytes read back from swap and written out to it since the computer started: (in, out)."""
+    pages = {}
+    for line in (_read(f"{PROCFS}/vmstat") or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("pswpin", "pswpout"):
+            pages[key] = _int(value) or 0
+    return pages.get("pswpin", 0) * PAGE, pages.get("pswpout", 0) * PAGE
+
+
+_net_kinds = {}  # interface -> what it is; asked again every minute, as adapters come and go
+_net_kinds_at = [0.0]
+
+
+def net_kind(iface):
+    """What a Linux network interface is: "wifi", "ethernet", "vpn", "virtual" or "loopback"."""
+    path = f"{SYSFS}/class/net/{iface}"
+    arp_type = _read(path + "/type")
+    if iface == "lo" or arp_type == "772":
+        return "loopback"
+    if os.path.exists(path + "/device"):  # hardware: an adapter, or a virtual machine's own
+        return "wifi" if os.path.isdir(path + "/wireless") or os.path.exists(path + "/phy80211") else "ethernet"
+    # VPNs: tun devices (IFF_TUN), WireGuard and other links without Ethernet framing, PPP, IP tunnels.
+    # A tap device (IFF_TAP) is usually a virtual machine's network card instead.
+    try:
+        tun = int(_read(path + "/tun_flags") or "", 0)  # written in hex, as "0x1001"
+    except ValueError:
+        tun = None
+    if (tun is not None and tun & 1) or arp_type in ("65534", "512", "768", "776", "778") \
+            or iface.startswith(("wg", "tun", "tailscale", "zt", "ppp", "vpn")):
+        return "vpn"
+    return "virtual"  # bridges, Docker's and virtual machines' links, VLANs
+
+
+def read_interfaces():
+    """Each network interface's bytes received and sent since boot, and what it is:
+    {iface: (in, out, kind)}."""
+    now = time.monotonic()
+    if now - _net_kinds_at[0] > 60:
+        _net_kinds.clear()
+        _net_kinds_at[0] = now
+    out = {}
+    with open(f"{PROCFS}/net/dev") as f:
         for line in f.readlines()[2:]:
             name, data = line.split(":", 1)
-            if name.strip() == "lo":
-                continue
+            name = name.strip()
+            if name not in _net_kinds:
+                _net_kinds[name] = net_kind(name)
             fields = data.split()
-            rx += int(fields[0])
-            tx += int(fields[8])
-    return rx, tx
+            out[name] = (int(fields[0]), int(fields[8]), _net_kinds[name])
+    return out
 
 
-def read_cpu_temp():
-    """Best-effort CPU temperature in °C, or None."""
-    base = "/sys/class/hwmon"
-    preferred = ("k10temp", "coretemp", "zenpower", "cpu_thermal", "acpitz")
-    found = {}
+def hardware_ifaces(interfaces):
+    """The interfaces of read_interfaces() whose traffic makes the network's total.
+
+    Only adapters count: a VPN's traffic also crosses the Wi-Fi or Ethernet port, and so does a
+    container's or a virtual machine's, through their bridges, so adding those up would count the same
+    bytes two or three times. Where there is no adapter at all, as inside a container, every interface but
+    loopback and VPNs counts."""
+    hw = [name for name, v in interfaces.items() if v[2] in ("wifi", "ethernet")]
+    return hw or [name for name, v in interfaces.items() if v[2] not in ("loopback", "vpn")] \
+        or [name for name, v in interfaces.items() if v[2] != "loopback"]
+
+
+def net_totals(interfaces):
+    """Bytes received and sent over the network hardware, from read_interfaces()."""
+    names = hardware_ifaces(interfaces)
+    return sum(interfaces[n][0] for n in names), sum(interfaces[n][1] for n in names)
+
+
+def read_net_bytes():
+    return net_totals(read_interfaces())
+
+
+# network detail: each connection's address, the Wi-Fi signal, how fast the router answers. Some of these
+# run commands, so the Worker reads them, away from the window.
+class IfAddrs(ctypes.Structure):  # struct ifaddrs, <ifaddrs.h>
+    pass
+
+
+IfAddrs._fields_ = [("ifa_next", ctypes.POINTER(IfAddrs)), ("ifa_name", ctypes.c_char_p),
+                    ("ifa_flags", ctypes.c_uint), ("ifa_addr", ctypes.c_void_p), ("ifa_netmask", ctypes.c_void_p),
+                    ("ifa_dstaddr", ctypes.c_void_p), ("ifa_data", ctypes.c_void_p)]
+_libc_any = []  # the C library, loaded when first wanted
+
+
+def read_addresses():
+    """Each interface's IP addresses, IPv4 first: {iface: ["192.168.1.20", "2a02:…"]}. Link-local ones
+    (169.254.…, fe80::…), which any connection has, are left out."""
+    if not _libc_any:
+        libc = ctypes.CDLL(None)
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(IfAddrs))]
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(IfAddrs)]
+        _libc_any.append(libc)
+    libc, head = _libc_any[0], ctypes.POINTER(IfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)):
+        return {}
+    out = {}
     try:
-        for hw in os.listdir(base):
-            path = os.path.join(base, hw)
-            try:
-                with open(os.path.join(path, "name")) as f:
-                    name = f.read().strip()
-            except OSError:
-                continue
-            temps = []
-            for fn in os.listdir(path):
-                if fn.startswith("temp") and fn.endswith("_input"):
-                    try:
-                        with open(os.path.join(path, fn)) as f:
-                            temps.append(int(f.read().strip()) / 1000)
-                    except (OSError, ValueError):
-                        pass
-            if temps:
-                found[name] = max(temps)
-    except OSError:
-        return None
-    for name in preferred:
-        if name in found:
-            return found[name]
+        node = head
+        while node:
+            ifa = node.contents
+            addr = None
+            if ifa.ifa_addr:
+                raw = ctypes.string_at(ifa.ifa_addr, 2)  # BSD's sockaddr starts with its length
+                family = raw[1] if IS_MAC else int.from_bytes(raw, sys.byteorder)
+                if family == socket.AF_INET:
+                    addr = socket.inet_ntop(family, ctypes.string_at(ifa.ifa_addr + 4, 4))
+                    addr = None if addr.startswith("169.254.") else addr
+                elif family == socket.AF_INET6:
+                    addr = socket.inet_ntop(family, ctypes.string_at(ifa.ifa_addr + 8, 16))
+                    addr = None if addr.lower().startswith("fe80") else addr
+            if addr:
+                out.setdefault(ifa.ifa_name.decode(errors="replace"), []).append(addr)
+            node = ifa.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return {name: sorted(addrs, key=lambda a: ":" in a) for name, addrs in out.items()}
+
+
+def read_gateway():
+    """The router: (its IPv4 address, the interface that reaches it), from the default route; or None."""
+    best = None
+    for line in (_read(f"{PROCFS}/net/route") or "").splitlines()[1:]:
+        f = line.split()  # Iface Destination Gateway Flags RefCnt Use Metric Mask…, in hex
+        if len(f) >= 8 and f[1] == "00000000" and int(f[3], 16) & 2:  # to anywhere, through a gateway
+            if best is None or int(f[6]) < best[0]:
+                best = (int(f[6]), socket.inet_ntoa(struct.pack("=I", int(f[2], 16))), f[0])
+    return best[1:] if best else None
+
+
+def find_tool(name):
+    """A command's path, looking in the admin folders too (iw is in /usr/sbin, out of most users' PATH)."""
+    return shutil.which(name, path=os.pathsep.join((os.environ.get("PATH", ""), "/usr/sbin", "/sbin",
+                                                   "/usr/bin", "/bin")))
+
+
+def ping_ms(host):
+    """How long host takes to answer one ping, in ms; None if it doesn't answer within a second, False
+    where there's no ping command."""
+    ping = "/sbin/ping" if IS_MAC else find_tool("ping")
+    if not ping:
+        return False
+    wait = ("-t", "1") if IS_MAC else ("-W", "1")  # macOS's -W is in ms, Linux's in seconds
+    m = re.search(r"time[=<]([\d.]+) ?ms", _run(ping, "-n", "-c", "1", *wait, host, timeout=3))
+    return float(m.group(1)) if m else None
+
+
+def read_wifi():
+    """The Wi-Fi connection now: {"iface", "signal" and "noise" in dBm, "rate" in Mb/s}; None if there's
+    none. Linux gives the signal in /proc/net/wireless, and iw (when installed) the speed."""
+    for line in (_read(f"{PROCFS}/net/wireless") or "").splitlines()[2:]:
+        iface, _, rest = line.partition(":")
+        f = rest.split()  # status, link quality, signal level, noise level…
+        if len(f) < 4:
+            continue
+        signal, noise = float(f[2].rstrip(".")), float(f[3].rstrip("."))
+        if signal > 0:  # some drivers give it as an unsigned byte
+            signal -= 256
+        if signal <= -256 or signal == 0:  # not connected
+            continue
+        wifi = {"iface": iface.strip(), "signal": signal, "noise": noise if -256 < noise < 0 else None, "rate": None}
+        iw = find_tool("iw")
+        link = iw and iw_link(_run(iw, "dev", wifi["iface"], "link", timeout=3))
+        if link:
+            wifi["rate"] = link.get("rate")
+        return wifi
     return None
 
 
-def read_battery():
-    base = "/sys/class/power_supply"
-    try:
-        for dev in os.listdir(base):
-            p = os.path.join(base, dev)
+def read_link_speeds(interfaces):
+    """Each Ethernet port's speed now, in Mb/s: {iface: speed}."""
+    speeds = {}
+    for name, (_, _, kind) in interfaces.items():
+        if kind == "ethernet":
             try:
-                with open(os.path.join(p, "type")) as f:
-                    if f.read().strip() != "Battery":
-                        continue
-                with open(os.path.join(p, "capacity")) as f:
-                    cap = int(f.read().strip())
-                with open(os.path.join(p, "status")) as f:
-                    status = f.read().strip()
-                return cap, status
-            except (OSError, ValueError):
+                speed = ethtool_link(name).get("speed")
+            except OSError:  # a driver that doesn't say, as many virtual machines' don't
+                speed = None
+            if speed:
+                speeds[name] = speed
+    return speeds
+
+
+VPN_NAMES = (("wg", "WireGuard"), ("tailscale", "Tailscale"), ("zt", "ZeroTier"), ("ppp", "PPP"))  # by name
+
+
+def wifi_quality(dbm):
+    return "excellent" if dbm >= -55 else "good" if dbm >= -65 else "fair" if dbm >= -75 else "weak"
+
+
+# sensors: what the kernel's hardware monitors (hwmon) give, named by the chip they belong to
+HWMON_TITLES = (("coretemp", "Processor"), ("k10temp", "Processor"), ("zenpower", "Processor"),
+                ("cpu_thermal", "Processor"), ("soc_thermal", "Processor"), ("nvme", "SSD"), ("drivetemp", "Disk"),
+                ("amdgpu", "Graphics"), ("radeon", "Graphics"), ("nouveau", "Graphics"), ("i915", "Graphics"),
+                ("xe", "Graphics"), ("iwlwifi", "Wi-Fi"), ("mt7", "Wi-Fi"), ("ath1", "Wi-Fi"), ("pch_", "Chipset"),
+                ("acpitz", "Motherboard"), ("nct", "Motherboard"), ("it87", "Motherboard"), ("f718", "Motherboard"),
+                ("thinkpad", "Laptop"), ("dell_smm", "Laptop"), ("asus", "Laptop"), ("hp", "Laptop"),
+                ("applesmc", "Mac"), ("BAT", "Battery"), ("spd", "Memory"), ("jc42", "Memory"))
+
+
+def _numbered(path):
+    """temp2_input before temp10_input."""
+    return [int(n) for n in re.findall(r"\d+", os.path.basename(path))]
+
+
+def read_sensors():
+    """Temperatures, fans and power: {"temps": [(title, hottest °C, note)], "fans": [(title, rpm, slowest,
+    fastest)], "power": [(title, W, note)], "cpu": the processor's °C or None, "thermal": None}."""
+    out = {"temps": [], "fans": [], "power": [], "cpu": None, "thermal": None}
+    for hw in sorted(glob.glob(f"{SYSFS}/class/hwmon/hwmon*"), key=_numbered):
+        chip = _read(hw + "/name") or ""
+        title = next((t for prefix, t in HWMON_TITLES if chip.startswith(prefix)), chip)
+        model = " ".join((_read(hw + "/device/model") or "").split())  # an NVMe drive's
+        readings = []
+        inputs = sorted(glob.glob(hw + "/temp*_input"), key=_numbered)
+        for path in inputs:
+            value = _int(_read(path))  # m°C
+            if value is not None and -40000 < value < 150000 and value != 0:
+                label = _read(path[:-6] + "_label") or (f"sensor {_numbered(path)[0]}" if len(inputs) > 1 else "")
+                readings.append((label, value / 1000))
+        if readings:
+            hottest = max(t for _, t in readings)
+            shown = ", ".join(f"{label} {t:.0f} °C" for label, t in readings[:4] if label)
+            more = f" and {len(readings) - 4} more" if len(readings) > 4 else ""
+            out["temps"].append((title, hottest, " · ".join(filter(None, (model, shown + more)))))
+            if title == "Processor" and (out["cpu"] is None or hottest > out["cpu"]):
+                out["cpu"] = hottest
+        fans = sorted(glob.glob(hw + "/fan*_input"), key=_numbered)
+        for path in fans:
+            rpm = _int(_read(path))
+            # a board lists headers with no fan on them at 0; a laptop's only fan can stop when cool
+            if rpm is None or (rpm == 0 and len(fans) > 2):
                 continue
-    except OSError:
-        pass
+            label = _read(path[:-6] + "_label") or (f"Fan {_numbered(path)[0]}" if len(fans) > 1 else "Fan")
+            out["fans"].append((label, rpm, _int(_read(path[:-6] + "_min")), _int(_read(path[:-6] + "_max"))))
+        for path in sorted(glob.glob(hw + "/power*_average") + glob.glob(hw + "/power*_input"), key=_numbered):
+            microwatts = _int(_read(path))
+            if microwatts:
+                label = _read(re.sub(r"_(average|input)$", "_label", path))
+                out["power"].append((f"{title} power", microwatts / 1e6, label or ""))
+                break  # one per chip: average and input are the same reading
+    if out["cpu"] is None:  # no processor chip in hwmon: the ACPI thermal zone is the nearest
+        out["cpu"] = next((t for title, t, _ in out["temps"] if title == "Motherboard"), None)
+    order = [title for _, title in HWMON_TITLES]
+    out["temps"].sort(key=lambda temp: order.index(temp[0]) if temp[0] in order else len(order))
+    return out
+
+
+def read_battery():
+    """The battery: {"percent", "status" (Charging, Discharging, Full, Not charging), "time_left" in s,
+    "health" in % of its first capacity, "cycles", "watts" going in or out, "temp" in °C}, leaving out what it
+    doesn't tell; None without one."""
+    for path in sorted(glob.glob(f"{SYSFS}/class/power_supply/*")):
+        # "Device": a mouse's or headphones' battery, not the computer's
+        if _read(path + "/type") != "Battery" or _read(path + "/scope") == "Device":
+            continue
+        percent = _int(_read(path + "/capacity"))
+        if percent is None:
+            continue
+        bat = {"percent": percent, "status": _read(path + "/status") or "Unknown"}
+        # energy in µWh and power in µW, or else charge in µAh and current in µA
+        now, full, design = (_int(_read(f"{path}/energy_{k}")) for k in ("now", "full", "full_design"))
+        rate = _int(_read(path + "/power_now"))
+        watts = rate and abs(rate) / 1e6
+        if now is None:
+            now, full, design = (_int(_read(f"{path}/charge_{k}")) for k in ("now", "full", "full_design"))
+            rate, volts = _int(_read(path + "/current_now")), _int(_read(path + "/voltage_now"))
+            watts = rate and volts and abs(rate) * volts / 1e12
+        rate = abs(rate or 0)  # some drivers give it below 0 while draining
+        if rate and now is not None:
+            if bat["status"] == "Discharging":
+                bat["time_left"] = now / rate * 3600
+            elif bat["status"] == "Charging" and full:
+                bat["time_left"] = max(full - now, 0) / rate * 3600
+        if full and design:
+            bat["health"] = 100 * full / design
+        bat["cycles"] = _int(_read(path + "/cycle_count")) or None  # 0: it doesn't count them
+        bat["watts"] = watts or None
+        temp = _int(_read(path + "/temp"))  # tenths of °C
+        bat["temp"] = temp / 10 if temp else None
+        return bat
     return None
 
 
@@ -177,7 +485,7 @@ def read_cpu_model():
     return "CPU"
 
 
-DISK_PATH, DISK_TITLE = "/", "Disk (/)"
+DISK_PATH = "/"
 DISK_UNIT = 1024  # bytes per KB on the Disk card
 
 
@@ -185,25 +493,300 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 CLK = os.sysconf("SC_CLK_TCK")
 
 
-def read_processes():
-    """Return dict pid -> (name, cpu_ticks, rss_bytes)."""
+_full_names = {}  # (pid, start time) -> its full name, where the kernel's is cut at 15 characters
+
+
+def _full_name(pid, comm, start):
+    """A process's name in full: /proc/<pid>/stat cuts it at 15 characters ("gnome-shell-cal"), but its
+    command line starts with the whole of it ("gnome-shell-calendar-server")."""
+    if len(comm) < 15:
+        return comm
+    key = (pid, start)
+    if key not in _full_names:
+        base = os.path.basename((_read(f"{PROCFS}/{pid}/cmdline") or "").split("\0")[0])
+        _full_names[key] = base if base.startswith(comm) else comm
+    return _full_names[key]
+
+
+PF_KTHREAD = 0x00200000  # a process's flag: it is one of the kernel's own threads
+
+
+def read_processes(io=False):
+    """Each process: {pid: (name, CPU time in clock ticks, memory in bytes, threads, bytes read from disk,
+    bytes written)}. The disk counts come from /proc/<pid>/io, only when io is asked, and only for the
+    user's own processes (others' say None). The kernel's own threads (kworker/0:1 and a hundred more)
+    are left out, as htop does: they aren't apps, and hold no memory of their own."""
     procs = {}
-    for pid in os.listdir("/proc"):
+    for pid in os.listdir(PROCFS):
         if not pid.isdigit():
             continue
         try:
-            with open(f"/proc/{pid}/stat") as f:
+            with open(f"{PROCFS}/{pid}/stat") as f:
                 data = f.read()
-            # name is in parentheses and may contain spaces
+            # the name is in parentheses and may hold spaces and parentheses itself
             lpar, rpar = data.index("("), data.rindex(")")
-            name = data[lpar + 1:rpar]
             rest = data[rpar + 2:].split()
-            ticks = int(rest[11]) + int(rest[12])  # utime + stime
-            rss = int(rest[21]) * PAGE
-            procs[int(pid)] = (name, ticks, rss)
+            # state ppid … flags(6) … utime(11) stime(12) … num_threads(17) … starttime(19) vsize rss(21)
+            if int(rest[6]) & PF_KTHREAD:
+                continue
+            name = _full_name(int(pid), data[lpar + 1:rpar], rest[19])
+            ticks, threads, rss = int(rest[11]) + int(rest[12]), int(rest[17]), int(rest[21]) * PAGE
         except (OSError, ValueError, IndexError):
             continue
+        read = written = None
+        if io:
+            try:
+                with open(f"{PROCFS}/{pid}/io") as f:
+                    counts = dict(line.split(": ", 1) for line in f.read().splitlines() if ": " in line)
+                read, written = int(counts["read_bytes"]), int(counts["write_bytes"])
+            except (OSError, KeyError, ValueError):
+                pass
+        procs[int(pid)] = (name, ticks, rss, threads, read, written)
+    if len(_full_names) > 2 * len(procs) + 100:  # forget the processes that ended
+        for key in [k for k in _full_names if k[0] not in procs]:
+            del _full_names[key]
     return procs
+
+
+# disks: whole ones only, not their partitions or what is built on them (loop devices, LVM, RAID,
+# encryption), so no byte is counted twice
+SKIP_BLOCK = ("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "drbd")
+
+
+def is_disk(name):
+    """Whether a /sys/block name is a disk of its own, not a virtual one or a hidden part of one."""
+    return not name.startswith(SKIP_BLOCK) and not re.search(r"boot\d|rpmb|^nvme\d+c\d+", name)
+
+
+def linux_disk_model(path):
+    """A disk's maker and model from its /sys/block folder, such as "Samsung SSD 980 PRO 1TB"; or ""."""
+    dev = path + "/device"
+    model = " ".join((_read(dev + "/model") or _read(dev + "/name") or "").split())
+    vendor = (_read(dev + "/vendor") or "").strip()  # SCSI's, such as "SanDisk"; a number on virtio
+    if model and vendor and vendor.upper() not in ("ATA", "NVME") and not vendor.startswith("0x") \
+            and not model.lower().startswith(vendor.lower()):
+        model = f"{vendor} {model}"
+    return model
+
+
+def read_disk_io():
+    """Bytes each disk has read and written since the computer started, and how long it was busy in ms:
+    {name: (read, written, busy)}."""
+    out = {}
+    for line in (_read(f"{PROCFS}/diskstats") or "").splitlines():
+        # major minor name reads merged sectors-read ms writes merged sectors-written ms in-flight busy-ms …
+        f = line.split()
+        # partitions are listed too, but have no folder of their own in /sys/block
+        if len(f) >= 13 and is_disk(f[2]) and os.path.exists(f"{SYSFS}/block/{f[2]}/device"):
+            out[f[2]] = (int(f[5]) * 512, int(f[9]) * 512, int(f[12]))  # always 512-byte sectors here
+    return out
+
+
+_disk_labels = {}  # disk -> (model, note): asked once each
+
+
+def disk_label(name):
+    """(model, note) for a disk that read_disk_io names, such as ("Samsung SSD 980 1TB", "nvme0n1")."""
+    if name not in _disk_labels:
+        path = f"{SYSFS}/block/{name}"
+        real = os.path.realpath(path)
+        removable = _read(path + "/removable") == "1" or "/usb" in real
+        virtual = name.startswith(("vd", "xvd")) or "/virtio" in real  # a virtual machine's: they have no model
+        _disk_labels[name] = (linux_disk_model(path) or ("Virtual disk" if virtual else "Disk"),
+                              f"{name} · removable" if removable else name)
+    return _disk_labels[name]
+
+
+# the file systems of disks: others are in memory (tmpfs), the system's own (proc, cgroup…), on the network
+# or read-only images (squashfs, iso9660), whose space says nothing
+LOCAL_FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3",
+                     "fuseblk", "zfs", "bcachefs", "jfs", "reiserfs", "hfsplus", "nilfs2"}
+FS_NAMES = {"vfat": "FAT", "exfat": "exFAT", "ntfs": "NTFS", "ntfs3": "NTFS", "fuseblk": "FUSE",
+            "apfs": "APFS", "hfs": "Mac OS Extended", "msdos": "FAT"}
+
+
+def _unescape_mount(text):
+    r"""/proc/mounts writes spaces and tabs in paths as octal, such as \040."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
+def read_volumes():
+    """The space on each mounted volume: [(mount point, name, file system, total, used, free)], "/"
+    first. A volume mounted twice (bind mounts, btrfs subvolumes, a ZFS pool's datasets) is there once."""
+    seen, out = set(), []
+    for line in (_read(f"{PROCFS}/self/mounts") or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        device, mount, kind = _unescape_mount(parts[0]), _unescape_mount(parts[1]), parts[2]
+        key = device.split("/")[0] if kind == "zfs" else device
+        # "/" always: in a container or a live session it is an overlay
+        if (mount != "/" and kind not in LOCAL_FILESYSTEMS) or key in seen or not os.path.isdir(mount):
+            continue
+        try:
+            st = os.statvfs(mount)
+        except OSError:
+            continue
+        if st.f_blocks:
+            seen.add(key)
+            name = os.path.basename(mount) if mount.startswith(("/media/", "/run/media/")) else mount
+            out.append((mount, name, FS_NAMES.get(kind, kind), st.f_blocks * st.f_frsize,
+                        (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_bavail * st.f_frsize))
+    return sorted(out, key=lambda v: (v[0] != "/", v[0]))
+
+
+def disk_path_volume():
+    """Where read_volumes finds none: the space where Pulse looks by default."""
+    du = shutil.disk_usage(DISK_PATH)
+    return [(DISK_PATH, DISK_PATH, "", du.total, du.used, du.free)]
+
+
+# graphics: AMD's driver tells its use in sysfs and NVIDIA's through its NVML library; the others (Intel's,
+# and most ARM boards') tell how long each app used the GPU in /proc/<pid>/fdinfo, as `intel_gpu_top`
+# and nvtop read it
+_gpu_devices = []  # the PCI display controllers, found once
+
+
+def _linux_gpu_devices():
+    if not _gpu_devices:
+        for dev in sorted(glob.glob(f"{SYSFS}/bus/pci/devices/*")):
+            if (_read(dev + "/class") or "").startswith("0x03"):
+                _gpu_devices.append({"dir": dev, "slot": os.path.basename(dev), "driver": _driver(dev),
+                                     "name": pci_device_name(dev)})
+        _gpu_devices.append(None)  # looked
+    return [g for g in _gpu_devices if g]
+
+
+class NvmlUtilization(ctypes.Structure):  # nvmlUtilization_t, <nvml.h>
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class NvmlMemory(ctypes.Structure):  # nvmlMemory_t
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class NvmlPciInfo(ctypes.Structure):  # nvmlPciInfo_t
+    _fields_ = [("busIdLegacy", ctypes.c_char * 16), ("domain", ctypes.c_uint), ("bus", ctypes.c_uint),
+                ("device", ctypes.c_uint), ("pciDeviceId", ctypes.c_uint), ("pciSubSystemId", ctypes.c_uint),
+                ("busId", ctypes.c_char * 32)]
+
+
+_nvml = []  # NVIDIA's library once started, or None where there is none
+
+
+def read_nvidia():
+    """Each NVIDIA GPU's use, by its PCI slot's last 7 characters ("01:00.0")."""
+    if not _nvml:
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            _nvml.append(lib if lib.nvmlInit_v2() == 0 else None)
+        except OSError:
+            _nvml.append(None)
+    lib, out = _nvml[0], {}
+    count = ctypes.c_uint()
+    if not lib or lib.nvmlDeviceGetCount_v2(ctypes.byref(count)):
+        return out
+    for i in range(count.value):
+        handle = ctypes.c_void_p()
+        pci = NvmlPciInfo()
+        if lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(handle)) or \
+                lib.nvmlDeviceGetPciInfo_v3(handle, ctypes.byref(pci)):
+            continue
+        util, mem, temp, power = NvmlUtilization(), NvmlMemory(), ctypes.c_uint(), ctypes.c_uint()
+        gpu = {"busy": None if lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) else util.gpu}
+        if not lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)):
+            gpu["memory"], gpu["memory_total"] = mem.used, mem.total
+        if not lib.nvmlDeviceGetTemperature(handle, 0, ctypes.byref(temp)):  # NVML_TEMPERATURE_GPU
+            gpu["temp"] = temp.value
+        if not lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(power)):  # in mW
+            gpu["power"] = power.value / 1000
+        out[pci.busId.decode()[-7:].lower()] = gpu
+    return out
+
+
+_drm_prev = {}  # (device, client) -> (when, {engine: GPU time used in ns, or (cycles, total cycles)})
+
+
+def read_drm_busy():
+    """How busy each GPU was since the last call, from its clients' fdinfo: {PCI slot or driver: %}, the
+    busiest engine's share of the time (3D, video, copying…). Only apps Pulse may look into count: the
+    user's own, which on a desktop includes the compositor that draws the screen."""
+    now, clients = time.monotonic(), {}
+    for pid in os.listdir(PROCFS):
+        if not pid.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"{PROCFS}/{pid}/fd")
+        except OSError:  # another user's, or gone
+            continue
+        for fd in fds:
+            try:
+                if not os.readlink(f"{PROCFS}/{pid}/fd/{fd}").startswith("/dev/dri/"):
+                    continue
+                with open(f"{PROCFS}/{pid}/fdinfo/{fd}") as f:
+                    info = dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in f))
+            except OSError:
+                continue
+            device = info.get("drm-pdev") or info.get("drm-driver")
+            if not device or not info.get("drm-client-id"):
+                continue
+            engines = {}
+            for key, value in info.items():
+                if key.startswith("drm-engine-") and value.endswith(" ns"):  # "drm-engine-render: 1234 ns"
+                    # an engine class may have several engines, such as two for video
+                    capacity = _int(info.get(f"drm-engine-capacity-{key[11:]}")) or 1
+                    engines[key[11:]] = int(value.split()[0]) / capacity
+                elif key.startswith("drm-cycles-"):  # Intel's xe: busy cycles out of the GPU's total cycles
+                    total = _int(info.get(f"drm-total-cycles-{key[11:]}"))
+                    if total:
+                        engines[key[11:]] = (int(value.split()[0]), total)
+            clients[(device, info["drm-client-id"])] = (now, engines)  # an app's fds can share one client
+    busy = {}
+    for (device, client), (when, engines) in clients.items():
+        old = _drm_prev.get((device, client))
+        if not old:  # new since the last time: it counts from the next
+            busy.setdefault(device, {})
+            continue
+        shares = busy.setdefault(device, {})
+        for engine, value in engines.items():
+            before = old[1].get(engine)
+            if isinstance(value, tuple) and isinstance(before, tuple) and value[1] > before[1]:
+                share = (value[0] - before[0]) / (value[1] - before[1])
+            elif isinstance(value, float) and isinstance(before, float):
+                share = (value - before) / 1e9 / max(when - old[0], 1e-3)
+            else:
+                continue
+            shares[engine] = shares.get(engine, 0) + max(share, 0)
+    _drm_prev.clear()
+    _drm_prev.update(clients)
+    return {device: min(100 * max(shares.values(), default=0), 100) for device, shares in busy.items()}
+
+
+def read_gpus():
+    """Each GPU's use now: [{"name", "busy" %, "memory" and "memory_total" in bytes, "temp" in °C, "power"
+    in W, "own_apps": counted from the user's apps only}], leaving out what a GPU doesn't tell."""
+    drivers = {d["driver"] for d in _linux_gpu_devices()}
+    nvidia = read_nvidia() if "nvidia" in drivers else {}
+    drm = read_drm_busy() if not drivers or drivers - {"amdgpu", "nvidia"} else {}
+    gpus = []
+    for dev in _linux_gpu_devices():
+        gpu, path = {"name": dev["name"]}, dev["dir"]
+        if dev["driver"] == "amdgpu":
+            gpu["busy"] = _int(_read(path + "/gpu_busy_percent"))
+            gpu["memory"], gpu["memory_total"] = (_int(_read(path + f"/mem_info_vram_{k}")) for k in ("used", "total"))
+            for hwmon in glob.glob(path + "/hwmon/hwmon*")[:1]:
+                temp = _int(_read(hwmon + "/temp1_input"))  # m°C, at the chip's edge
+                power = _int(_read(hwmon + "/power1_average") or _read(hwmon + "/power1_input"))  # µW
+                gpu["temp"], gpu["power"] = temp and temp / 1000, power and power / 1e6
+        gpu.update(nvidia.get(dev["slot"][-7:].lower(), {}))
+        if gpu.get("busy") is None and dev["slot"] in drm:
+            gpu["busy"], gpu["own_apps"] = drm[dev["slot"]], True
+        if gpu.get("busy") is not None:
+            gpus.append(gpu)
+    if not _linux_gpu_devices():  # boards whose graphics aren't on PCI, such as the Raspberry Pi's
+        gpus = [{"name": f"Built-in graphics ({device})", "busy": share, "own_apps": True}
+                for device, share in drm.items() if ":" not in device]
+    return gpus
 
 
 # ---------------------------------------------------------------- macOS readers
@@ -269,6 +852,18 @@ class Timeval(ctypes.Structure):  # struct timeval, <sys/_types/_timeval.h>
     _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", I32)]
 
 
+class StatFs(ctypes.Structure):  # struct statfs with 64-bit inode numbers, <sys/mount.h>
+    _fields_ = [("f_bsize", U32), ("f_iosize", I32), ("f_blocks", U64), ("f_bfree", U64), ("f_bavail", U64),
+                ("f_files", U64), ("f_ffree", U64), ("f_fsid", I32 * 2), ("f_owner", U32), ("f_type", U32),
+                ("f_flags", U32), ("f_fssubtype", U32), ("f_fstypename", ctypes.c_char * 16),
+                ("f_mntonname", ctypes.c_char * 1024), ("f_mntfromname", ctypes.c_char * 1024),
+                ("f_flags_ext", U32), ("f_reserved", U32 * 7)]
+
+
+MNT_RDONLY, MNT_LOCAL, MNT_DONTBROWSE = 0x1, 0x1000, 0x100000  # <sys/mount.h>
+MNT_NOWAIT = 2  # getfsstat: what each file system last said, without asking (a network one could hang)
+
+
 def mac_sysctl(name, buf):
     """Fill the ctypes object buf with the sysctl value called name, and return it."""
     size = ctypes.c_size_t(ctypes.sizeof(buf))
@@ -278,7 +873,8 @@ def mac_sysctl(name, buf):
 
 
 def mac_read_cpu_times():
-    """Return list of (idle, total) for overall CPU then each core."""
+    """Like read_cpu_times: [(idle, total, user, system, I/O wait, steal)] for all cores, then each.
+    macOS doesn't count I/O wait or steal: they stay 0."""
     ncpu, count = ctypes.c_uint(), ctypes.c_uint()
     ticks = ctypes.POINTER(ctypes.c_uint)()
     if _libc.host_processor_info(_HOST, PROCESSOR_CPU_LOAD_INFO, ctypes.byref(ncpu),
@@ -288,30 +884,278 @@ def mac_read_cpu_times():
         cores = []
         for i in range(ncpu.value):
             user, system, idle, nice = ticks[i * CPU_STATE_MAX:(i + 1) * CPU_STATE_MAX]
-            cores.append((idle, user + system + idle + nice))
+            cores.append((idle, user + system + idle + nice, user + nice, system, 0, 0))
     finally:
         # the kernel maps a new array into our memory on every call: hand it back
         _libc.vm_deallocate(_TASK, ctypes.cast(ticks, ctypes.c_void_p).value,
                             count.value * ctypes.sizeof(ctypes.c_int))
-    return [(sum(c[0] for c in cores), sum(c[1] for c in cores))] + cores
+    return [tuple(map(sum, zip(*cores)))] + cores
 
 
-def mac_read_meminfo():
-    """Memory and swap in bytes, under the /proc/meminfo names that _update uses."""
+# --- CoreFoundation and IOKit: the I/O Registry tells what the kernel's other calls don't, such as each
+# disk's traffic, the GPU's use, the battery and which cores are which
+CF_UTF8 = 0x08000100  # kCFStringEncodingUTF8
+CF_SINT64, CF_FLOAT64 = 4, 6  # kCFNumberSInt64Type, kCFNumberFloat64Type
+IO_SEARCH_CHILDREN, IO_SEARCH_PARENTS = 1, 3  # kIORegistryIterateRecursively, and | kIORegistryIterateParents
+
+
+def cf_string(text):
+    """A new CFString, which the caller releases."""
+    return _cf.CFStringCreateWithCString(None, text.encode(), CF_UTF8)
+
+
+def cf_to_py(ref):
+    """A CoreFoundation value as str, int, float, bool, bytes, list or dict; None for other kinds."""
+    if not ref:
+        return None
+    kind = _cf.CFGetTypeID(ref)
+    if kind == _CF_TYPES["string"]:
+        size = _cf.CFStringGetMaximumSizeForEncoding(_cf.CFStringGetLength(ref), CF_UTF8) + 1
+        buf = ctypes.create_string_buffer(size)
+        return buf.value.decode(errors="replace") if _cf.CFStringGetCString(ref, buf, size, CF_UTF8) else ""
+    if kind == _CF_TYPES["number"]:
+        floating = _cf.CFNumberIsFloatType(ref)
+        value = ctypes.c_double() if floating else ctypes.c_int64()
+        _cf.CFNumberGetValue(ref, CF_FLOAT64 if floating else CF_SINT64, ctypes.byref(value))
+        return value.value
+    if kind == _CF_TYPES["boolean"]:
+        return bool(_cf.CFBooleanGetValue(ref))
+    if kind == _CF_TYPES["data"]:
+        return ctypes.string_at(_cf.CFDataGetBytePtr(ref), _cf.CFDataGetLength(ref))
+    if kind == _CF_TYPES["array"]:
+        return [cf_to_py(_cf.CFArrayGetValueAtIndex(ref, i)) for i in range(_cf.CFArrayGetCount(ref))]
+    if kind == _CF_TYPES["dictionary"]:
+        n = _cf.CFDictionaryGetCount(ref)
+        keys, values = (ctypes.c_void_p * n)(), (ctypes.c_void_p * n)()
+        _cf.CFDictionaryGetKeysAndValues(ref, keys, values)
+        return {cf_to_py(k): cf_to_py(v) for k, v in zip(keys, values)}
+    return None
+
+
+def io_property(entry, key, search=0):
+    """One property of an I/O Registry entry, as Python; with search, the first found in the entry or its
+    children (IO_SEARCH_CHILDREN) or parents (IO_SEARCH_PARENTS)."""
+    name = cf_string(key)
+    try:
+        ref = (_iokit.IORegistryEntrySearchCFProperty(entry, b"IOService", name, None, search) if search
+               else _iokit.IORegistryEntryCreateCFProperty(entry, name, None, 0))
+    finally:
+        _cf.CFRelease(name)
+    if not ref:
+        return None
+    try:
+        return cf_to_py(ref)
+    finally:
+        _cf.CFRelease(ref)
+
+
+def io_properties(entry):
+    """All of an I/O Registry entry's properties, as a dict."""
+    props = ctypes.c_void_p()
+    if _iokit.IORegistryEntryCreateCFProperties(entry, ctypes.byref(props), None, 0) or not props.value:
+        return {}
+    try:
+        return cf_to_py(props.value) or {}
+    finally:
+        _cf.CFRelease(props.value)
+
+
+def io_each(iterator, read):
+    """read(entry) for each entry an I/O Kit iterator gives, releasing them and the iterator."""
+    out = []
+    try:
+        while True:
+            entry = _iokit.IOIteratorNext(iterator)
+            if not entry:
+                return out
+            try:
+                out.append(read(entry))
+            finally:
+                _iokit.IOObjectRelease(entry)
+    finally:
+        _iokit.IOObjectRelease(iterator)
+
+
+def io_services(class_name, read):
+    """read(service) for each I/O Registry service of a class, such as "IOBlockStorageDriver"."""
+    iterator = ctypes.c_uint()
+    # IOServiceGetMatchingServices consumes the matching dictionary, so it isn't released here
+    if _iokit.IOServiceGetMatchingServices(0, _iokit.IOServiceMatching(class_name.encode()),
+                                           ctypes.byref(iterator)):
+        return []
+    return io_each(iterator.value, read)
+
+
+def mac_read_core_kinds():
+    """"P" or "E" for each core, as read_core_kinds: the device tree has a node for each (cpu0, cpu1…)
+    saying its cluster's type. None on Intel Macs, which have one kind."""
+    cpus = _iokit.IORegistryEntryFromPath(0, b"IODeviceTree:/cpus")
+    if not cpus:
+        return None
+    try:
+        iterator = ctypes.c_uint()
+        if _iokit.IORegistryEntryGetChildIterator(cpus, b"IODeviceTree", ctypes.byref(iterator)):
+            return None
+        found = io_each(iterator.value, lambda c: (io_property(c, "logical-cpu-id"), io_property(c, "cluster-type")))
+    finally:
+        _iokit.IOObjectRelease(cpus)
+    kinds = {n: kind[:1].decode() for n, kind in found if isinstance(n, int) and isinstance(kind, bytes)}
+    if len(set(kinds.values())) < 2 or not set(kinds.values()) <= {"P", "E"}:
+        return None
+    return [kinds.get(i) for i in range(max(kinds) + 1)]
+
+
+def mac_read_smt():
+    return mac_sysctl("hw.logicalcpu", ctypes.c_int()).value > mac_sysctl("hw.physicalcpu", ctypes.c_int()).value
+
+
+def mac_read_task_counts():
+    """(processes, threads), as top's header counts them: from the kernel's default processor set."""
+    load = (ctypes.c_int * 4)()  # struct processor_set_load_info: tasks, threads, load, mach factor
+    count = ctypes.c_uint(4)
+    if _libc.processor_set_statistics(_PSET, PROCESSOR_SET_LOAD_INFO, load, ctypes.byref(count)):
+        return None, None
+    return load[0], load[1]
+
+
+def mac_vm_statistics():
     vm = VMStatistics64()
     count = ctypes.c_uint(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int))  # HOST_VM_INFO64_COUNT
     if _libc.host_statistics64(_HOST, HOST_VM_INFO64, ctypes.byref(vm), ctypes.byref(count)):
         raise OSError("host_statistics64 failed")
+    return vm
+
+
+def mac_read_meminfo():
+    """Memory and swap in bytes, under the /proc/meminfo names that the Sampler uses, and the parts of
+    Activity Monitor's "Memory Used" (App, Wired, Compressed) and its "Cached files"."""
+    vm = mac_vm_statistics()
     total = mac_sysctl("hw.memsize", ctypes.c_uint64()).value
-    # Activity Monitor's "Memory Used": app memory (anonymous minus purgeable) + wired + compressed
-    used = (vm.internal_page_count - vm.purgeable_count + vm.wire_count
-            + vm.compressor_page_count) * _VM_PAGE
+    app = max(vm.internal_page_count - vm.purgeable_count, 0) * _VM_PAGE  # anonymous memory, less purgeable
+    wired, compressed = vm.wire_count * _VM_PAGE, vm.compressor_page_count * _VM_PAGE
+    used = app + wired + compressed
     swap = mac_sysctl("vm.swapusage", XswUsage())
     return {"MemTotal": total, "MemAvailable": max(total - used, 0),
-            "SwapTotal": swap.xsu_total, "SwapFree": swap.xsu_avail}
+            "SwapTotal": swap.xsu_total, "SwapFree": swap.xsu_avail,
+            "App": app, "Wired": wired, "Compressed": compressed,
+            "Cached files": min((vm.external_page_count + vm.purgeable_count) * _VM_PAGE, max(total - used, 0))}
 
 
-def mac_read_net_bytes():
+MAC_PRESSURE = {1: "Normal", 2: "Warning", 4: "Critical"}  # kern.memorystatus_vm_pressure_level
+
+
+def mac_read_memory_pressure():
+    level = mac_sysctl("kern.memorystatus_vm_pressure_level", ctypes.c_int()).value
+    return (MAC_PRESSURE.get(level, str(level)),
+            "macOS's own reading: Normal; Warning when it asks apps to give memory back; Critical when "
+            "memory is running out")
+
+
+def mac_read_swap_bytes():
+    """Like read_swap_bytes: the compressor's pages read back from swap and written out to it."""
+    vm = mac_vm_statistics()
+    return vm.swapins * _VM_PAGE, vm.swapouts * _VM_PAGE
+
+
+_mac_disks = {}  # BSD name -> (model, note, counted): asked once each
+
+
+def mac_read_disk_io():
+    """Like read_disk_io, from each disk driver's statistics. Disk images are left out: what they read
+    comes from a real disk, which counts it already. macOS keeps no busy time to compare, so that's None."""
+    def read(driver):
+        name = io_property(driver, "BSD Name", IO_SEARCH_CHILDREN)
+        if name and name not in _mac_disks:
+            chars = io_property(driver, "Device Characteristics", IO_SEARCH_PARENTS) or {}
+            proto = io_property(driver, "Protocol Characteristics", IO_SEARCH_PARENTS) or {}
+            where = proto.get("Physical Interconnect Location") or ""  # Internal, External, or File
+            _mac_disks[name] = ((chars.get("Product Name") or name).strip(),
+                                f"{name} · {where.lower()}" if where else name,
+                                proto.get("Physical Interconnect") != "Virtual Interface" and where != "File")
+        return name, io_property(driver, "Statistics")
+    out = {}
+    for name, stats in io_services("IOBlockStorageDriver", read):
+        if name and isinstance(stats, dict) and _mac_disks[name][2]:
+            out[name] = (stats.get("Bytes (Read)", 0), stats.get("Bytes (Write)", 0), None)
+    return out
+
+
+def mac_disk_label(name):
+    return _mac_disks.get(name, (name, name))[:2]
+
+
+def mac_read_volumes():
+    """Like read_volumes: the volumes Finder shows. "/" stands for the startup disk, whose volumes share
+    their space, so what's used is all of it but what's free."""
+    count = _getfsstat(None, 0, MNT_NOWAIT)
+    found = (StatFs * (max(count, 0) + 4))()  # room for any mounted meanwhile
+    count = _getfsstat(found, ctypes.sizeof(found), MNT_NOWAIT)
+    names = {}
+    try:  # "/" is "Macintosh HD", or as its owner renamed it: /Volumes has a link to it by that name
+        for entry in os.scandir("/Volumes"):
+            if entry.is_symlink() and os.path.realpath(entry.path) == "/":
+                names["/"] = entry.name
+    except OSError:
+        pass
+    out = []
+    for listed in found[:max(count, 0)]:
+        mount = listed.f_mntonname.decode(errors="replace")
+        flags = listed.f_flags
+        # local and shown in Finder; read-only ones but the system's are disk images, full by design
+        if not flags & MNT_LOCAL or flags & MNT_DONTBROWSE or (flags & MNT_RDONLY and mount != "/"):
+            continue
+        st = StatFs()
+        if _statfs(mount.encode(), ctypes.byref(st)) or not st.f_blocks:  # fresh numbers, local only
+            continue
+        total, free = st.f_blocks * st.f_bsize, st.f_bavail * st.f_bsize
+        kind = st.f_fstypename.decode(errors="replace")
+        out.append((mount, names.get(mount) or os.path.basename(mount) or mount, FS_NAMES.get(kind, kind),
+                    total, total - free, free))
+    return sorted(out, key=lambda v: (v[0] != "/", v[0]))
+
+
+def mac_read_gpus():
+    """Like read_gpus, from each GPU driver's performance statistics. Apple silicon's GPU shares the
+    memory with the processor: what it uses is part of the Memory card's."""
+    def read(accelerator):
+        stats = io_property(accelerator, "PerformanceStatistics") or {}
+        busy = stats.get("Device Utilization %", stats.get("GPU Activity(%)"))
+        if busy is None:
+            return None
+        name = io_property(accelerator, "model", IO_SEARCH_PARENTS)  # on the GPU itself, or its PCI card
+        name = (name.decode(errors="replace") if isinstance(name, bytes) else name or "GPU").strip("\0 ")
+        gpu = {"name": name, "busy": busy, "cores": io_property(accelerator, "gpu-core-count")}
+        if "vramUsedBytes" in stats:  # a graphics card with its own memory
+            gpu["memory"] = stats["vramUsedBytes"]
+            gpu["memory_total"] = stats["vramUsedBytes"] + stats.get("vramFreeBytes", 0) or None
+        elif "In use system memory" in stats:
+            gpu["memory"], gpu["shared"] = stats["In use system memory"], True
+        return gpu
+    return [gpu for gpu in io_services("IOAccelerator", read) if gpu]
+
+
+_if_names = {}  # interface index -> name
+
+
+def mac_net_kind(name, flags):
+    """What a macOS network interface is, by its name: en0, en1… are the Wi-Fi and Ethernet ports (and
+    Thunderbolt and USB adapters); utun, ipsec and ppp ones are VPNs; the rest are the system's own links,
+    such as AirDrop's (awdl0), bridges and virtual machines'."""
+    if flags & IFF_LOOPBACK:
+        return "loopback"
+    if re.fullmatch(r"en\d+", name):
+        return "wifi" if name == _mac_wifi_port[0] else "ethernet"
+    if name.startswith(("utun", "ipsec", "ppp", "tun", "wg", "zt")):
+        return "vpn"
+    return "virtual"
+
+
+_mac_wifi_port = [None]  # the Wi-Fi port's interface, such as "en1", once known
+
+
+def mac_read_interfaces():
+    """Each network interface's bytes received and sent since Pulse started counting, and what it is:
+    {iface: (in, out, kind)}."""
     mib = (ctypes.c_int * 6)(CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0)
     size = ctypes.c_size_t()
     if _libc.sysctl(mib, 6, None, ctypes.byref(size), None, 0):
@@ -322,7 +1166,7 @@ def mac_read_net_bytes():
         raise OSError(ctypes.get_errno(), "sysctl NET_RT_IFLIST2 failed")
     # one RTM_IFINFO2 message per interface, carrying 64-bit counters, each followed by its addresses.
     # macOS rounds these counters down to whole KB for apps like Pulse (only netstat & co. see exact ones).
-    rx = tx = off = 0
+    out, off = {}, 0
     seen = set()
     while off < size.value:
         msglen, _version, kind = struct.unpack_from("HBB", buf, off)
@@ -330,18 +1174,28 @@ def mac_read_net_bytes():
             break
         if kind == RTM_IFINFO2:
             ifm = IfMsgHdr2.from_buffer(buf, off)
-            if not ifm.ifm_flags & IFF_LOOPBACK:
-                seen.add(ifm.ifm_index)
-                rx += _net_total(ifm.ifm_index, 0, ifm.ifm_data.ifi_ibytes)
-                tx += _net_total(ifm.ifm_index, 1, ifm.ifm_data.ifi_obytes)
+            index = ifm.ifm_index
+            seen.add(index)
+            name = _if_names.get(index)
+            if name is None:
+                try:
+                    name = _if_names[index] = socket.if_indextoname(index)
+                except OSError:  # gone already
+                    name = f"if{index}"
+            out[name] = (_net_total(index, 0, ifm.ifm_data.ifi_ibytes),
+                         _net_total(index, 1, ifm.ifm_data.ifi_obytes), mac_net_kind(name, ifm.ifm_flags))
+            _mac_link_bps[name] = ifm.ifm_data.ifi_baudrate
         off += msglen
     for key in [k for k in _net_counters if k[0] not in seen]:  # interfaces that went away
         del _net_counters[key]
-    return rx, tx
+    for index in [i for i in _if_names if i not in seen]:  # and their names: an index can come back
+        del _if_names[index]
+    return out
 
 
 # (interface index, 0 = received / 1 = sent) -> [last counter from the kernel, running total]
 _net_counters = {}
+_mac_link_bps = {}  # interface -> its link's speed in bits/s, as the driver says
 
 
 def _net_total(index, direction, counter):
@@ -365,44 +1219,261 @@ def _net_total(index, direction, counter):
     return total
 
 
-def mac_read_cpu_temp():
-    """Apple Silicon has no public temperature API, so there is no reading."""
+def mac_read_link_speeds(interfaces):
+    """Like read_link_speeds, from what the interfaces' drivers told the last mac_read_interfaces."""
+    return {name: _mac_link_bps[name] // 1_000_000 for name, (_, _, kind) in interfaces.items()
+            if kind == "ethernet" and _mac_link_bps.get(name, 0) >= 1_000_000}
+
+
+def mac_read_gateway():
+    """Like read_gateway, from `route get default`."""
+    text = _run("/sbin/route", "-n", "get", "default", timeout=3)
+    gateway, iface = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", text), re.search(r"interface:\s*(\S+)", text)
+    return (gateway.group(1), iface and iface.group(1)) if gateway else None
+
+
+def mac_port_names():
+    """What System Settings calls each network port: {"en0": "Ethernet", "en1": "Wi-Fi", …}."""
+    names, port = {}, None
+    for line in _run("/usr/sbin/networksetup", "-listallhardwareports", timeout=10).splitlines():
+        key, _, value = line.partition(":")
+        if key == "Hardware Port":
+            port = value.strip()
+        elif key == "Device" and port:
+            names[value.strip()] = port
+            if port in ("Wi-Fi", "AirPort"):
+                _mac_wifi_port[0] = value.strip()
+    return names
+
+
+_objc_calls = {}  # (return type, argument types) -> objc_msgSend as a function of those
+
+
+def objc_send(restype, target, selector, *args, argtypes=()):
+    """Call target's Objective-C method selector, which returns restype."""
+    key = (restype, tuple(argtypes))
+    if key not in _objc_calls:
+        _objc_calls[key] = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(
+            ("objc_msgSend", _objc))
+    return _objc_calls[key](target, _objc.sel_registerName(selector), *args)
+
+
+def mac_read_wifi():
+    """Like read_wifi, from CoreWLAN, which needs no Location permission for the signal (only for the
+    network's name, which Pulse doesn't show)."""
+    if not _objc_calls.get("wlan"):
+        ctypes.CDLL("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
+        _objc_calls["wlan"] = True
+    pool = _objc.objc_autoreleasePoolPush()  # this thread's: what the calls below hand back is freed here
+    try:
+        client = objc_send(ctypes.c_void_p, _objc.objc_getClass(b"CWWiFiClient"), b"sharedWiFiClient")
+        iface = client and objc_send(ctypes.c_void_p, client, b"interface")
+        signal = iface and objc_send(ctypes.c_long, iface, b"rssiValue")
+        if not signal:  # no Wi-Fi, or not connected
+            return None
+        name = objc_send(ctypes.c_void_p, iface, b"interfaceName")
+        name = name and objc_send(ctypes.c_char_p, name, b"UTF8String").decode()
+        if name:
+            _mac_wifi_port[0] = name
+        return {"iface": name, "signal": signal, "noise": objc_send(ctypes.c_long, iface, b"noiseMeasurement") or None,
+                "rate": objc_send(ctypes.c_double, iface, b"transmitRate") or None}
+    finally:
+        _objc.objc_autoreleasePoolPop(pool)
+
+
+class SMCVersion(ctypes.Structure):  # the AppleSMC user client's structs, as smcFanControl and Stats copy them
+    _fields_ = [("major", U8), ("minor", U8), ("build", U8), ("reserved", U8), ("release", ctypes.c_uint16)]
+
+
+class SMCPLimit(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint16), ("length", ctypes.c_uint16), ("cpu", U32), ("gpu", U32), ("mem", U32)]
+
+
+class SMCKeyInfo(ctypes.Structure):
+    _fields_ = [("dataSize", U32), ("dataType", U32), ("dataAttributes", U8)]
+
+
+class SMCKeyData(ctypes.Structure):
+    _fields_ = [("key", U32), ("vers", SMCVersion), ("pLimitData", SMCPLimit), ("keyInfo", SMCKeyInfo),
+                ("result", U8), ("status", U8), ("data8", U8), ("data32", U32), ("bytes", U8 * 32)]
+
+
+SMC_CALL, SMC_READ, SMC_KEY_INFO = 2, 5, 9  # the user client's method, and its commands (in data8)
+_smc = []  # the connection to the SMC once opened, or None where it can't be
+_smc_keys = {}  # key -> (size, type), or None where the SMC hasn't the key
+
+
+def smc_read(key):
+    """One of the System Management Controller's readings, such as "F0Ac" (fan 0's speed), as a number;
+    None where this Mac hasn't it. Anyone may read them."""
+    if not _smc:
+        service = _iokit.IOServiceGetMatchingService(0, _iokit.IOServiceMatching(b"AppleSMC"))
+        conn = ctypes.c_uint()
+        opened = service and not _iokit.IOServiceOpen(service, _TASK, 0, ctypes.byref(conn))
+        if service:
+            _iokit.IOObjectRelease(service)
+        _smc.append(conn.value if opened else None)
+    if not _smc[0]:
+        return None
+
+    def call(command, size=0):
+        sent, got = SMCKeyData(key=struct.unpack(">I", key.encode())[0], data8=command), SMCKeyData()
+        sent.keyInfo.dataSize = size
+        length = ctypes.c_size_t(ctypes.sizeof(got))
+        if _iokit.IOConnectCallStructMethod(_smc[0], SMC_CALL, ctypes.byref(sent), ctypes.sizeof(sent),
+                                            ctypes.byref(got), ctypes.byref(length)) or got.result:
+            return None
+        return got
+    if key not in _smc_keys:
+        info = call(SMC_KEY_INFO)
+        _smc_keys[key] = info and (info.keyInfo.dataSize, struct.pack(">I", info.keyInfo.dataType).decode("latin-1"))
+    if not _smc_keys[key]:
+        return None
+    size, kind = _smc_keys[key]
+    got = call(SMC_READ, size)
+    if not got:
+        return None
+    data = bytes(got.bytes[:size])
+    if kind == "flt " and size == 4:
+        return struct.unpack("<f", data)[0]  # Apple silicon's: a float, in the chip's byte order
+    if kind == "fpe2" and size == 2:
+        return struct.unpack(">H", data)[0] / 4  # Intel Macs' fan speeds
+    if kind == "sp78" and size == 2:
+        return struct.unpack(">h", data)[0] / 256  # Intel Macs' temperatures
+    if kind in ("ui8 ", "ui16", "ui32"):
+        return int.from_bytes(data, "big")
     return None
 
 
-_battery_cache = [None, None]  # [when read, result]: pmset is a whole program, so ask every 30 s
+_hid = []  # the HID event system client, made once
+
+
+def mac_hid_temperatures():
+    """Apple silicon's temperature sensors: {name: °C}, such as "PMU tdie3" (the chip) or "NAND CH0 temp"
+    (the SSD). They are HID services giving temperature events; reading them takes some 50 ms."""
+    if not _hid:
+        client = _iokit.IOHIDEventSystemClientCreate(None)
+        if client:
+            matching = _cf.CFDictionaryCreateMutable(None, 0, *_CF_DICT_CALLBACKS)
+            for name, number in (("PrimaryUsagePage", 0xff00), ("PrimaryUsage", 5)):  # Apple's: temperature
+                key, value = cf_string(name), _cf.CFNumberCreate(None, CF_SINT64, ctypes.byref(ctypes.c_int64(number)))
+                _cf.CFDictionarySetValue(matching, key, value)
+                _cf.CFRelease(key)
+                _cf.CFRelease(value)
+            _iokit.IOHIDEventSystemClientSetMatching(client, matching)
+            _cf.CFRelease(matching)
+        _hid.append(client)
+    if not _hid[0]:
+        return {}
+    temps = {}
+    services = _iokit.IOHIDEventSystemClientCopyServices(_hid[0])
+    if not services:
+        return temps
+    product = cf_string("Product")
+    try:
+        for i in range(_cf.CFArrayGetCount(services)):
+            service = _cf.CFArrayGetValueAtIndex(services, i)
+            name_ref = _iokit.IOHIDServiceClientCopyProperty(service, product)
+            name = cf_to_py(name_ref)
+            if name_ref:
+                _cf.CFRelease(name_ref)
+            event = _iokit.IOHIDServiceClientCopyEvent(service, 15, 0, 0)  # kIOHIDEventTypeTemperature
+            if event:
+                value = _iokit.IOHIDEventGetFloatValue(event, 15 << 16)  # its temperature level field
+                _cf.CFRelease(event)
+                if isinstance(name, str) and 0 < value < 130:
+                    temps[name] = value
+    finally:
+        _cf.CFRelease(product)
+        _cf.CFRelease(services)
+    return temps
+
+
+THERMAL_STATES = ("Nominal", "Fair", "Serious", "Critical")  # NSProcessInfoThermalState
+
+
+def mac_thermal_state():
+    """macOS's own measure of how hot the Mac runs: from Serious it slows the processor down to cool it."""
+    if not _objc_calls.get("foundation"):
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        _objc_calls["foundation"] = True
+    pool = _objc.objc_autoreleasePoolPush()
+    try:
+        info = objc_send(ctypes.c_void_p, _objc.objc_getClass(b"NSProcessInfo"), b"processInfo")
+        state = objc_send(ctypes.c_long, info, b"thermalState") if info else -1
+    finally:
+        _objc.objc_autoreleasePoolPop(pool)
+    return THERMAL_STATES[state] if 0 <= state < len(THERMAL_STATES) else None
+
+
+# Apple silicon's sensors by name, for read_sensors' titles: its chip's dies, the GPU's, the SSD's, the battery's
+MAC_SENSOR_GROUPS = (("Processor", ("tdie", "ACC MTR", "SOC MTR")), ("Graphics", ("GPU MTR",)),
+                     ("SSD", ("NAND",)), ("Battery", ("battery", "Battery")))
+# Intel Macs': the SMC's keys for the same
+MAC_SMC_TEMPS = (("Processor", ("TC0P", "TC0D", "TC0E", "TC0F")), ("Graphics", ("TG0P", "TG0D")),
+                 ("Battery", ("TB0T",)))
+
+
+def mac_read_sensors():
+    """Like read_sensors: the temperature sensors (Apple silicon's, or the SMC's on Intel), the fans, the
+    whole Mac's power draw, and macOS's thermal state."""
+    out = {"temps": [], "fans": [], "power": [], "cpu": None, "thermal": mac_thermal_state()}
+    sensors = mac_hid_temperatures()
+    for title, marks in MAC_SENSOR_GROUPS:
+        values = [t for name, t in sensors.items() if any(mark in name for mark in marks)]
+        if values:
+            note = f"the hottest of {len(values)} sensors" if len(values) > 1 else ""
+            out["temps"].append((title, max(values), note))
+    if not out["temps"]:
+        for title, keys in MAC_SMC_TEMPS:
+            values = [t for t in map(smc_read, keys) if t and 0 < t < 130]
+            if values:
+                out["temps"].append((title, max(values), ""))
+    out["cpu"] = next((t for title, t, _ in out["temps"] if title == "Processor"), None)
+    fans = int(smc_read("FNum") or 0)
+    for i in range(fans):
+        rpm = smc_read(f"F{i}Ac")
+        if rpm is not None:
+            out["fans"].append((f"Fan {i + 1}" if fans > 1 else "Fan", round(rpm), smc_read(f"F{i}Mn"),
+                                smc_read(f"F{i}Mx")))
+    watts = smc_read("PSTR")  # the whole system's power, as the SMC measures it
+    if watts and 0 < watts < 1000:
+        out["power"].append(("Power", watts, "What the whole Mac draws now, from the wall or the battery"))
+    return out
+
+
+def mac_battery_from(props):
+    """read_battery's dict from AppleSmartBattery's properties."""
+    def signed(value):  # the registry keeps a negative current as its 64-bit two's complement
+        return value - (1 << 64) if isinstance(value, int) and value >= 1 << 63 else value
+    current, maximum = props.get("CurrentCapacity"), props.get("MaxCapacity")
+    if current is None or not maximum:
+        return None
+    # percents on Apple silicon (out of 100), mAh on Intel Macs
+    percent = round(100 * current / maximum)
+    plugged = props.get("ExternalConnected")
+    status = ("Charging" if props.get("IsCharging") else "Full" if props.get("FullyCharged")
+              else "Not charging" if plugged else "Discharging")
+    bat = {"percent": percent, "status": status}
+    minutes = props.get("AvgTimeToFull" if status == "Charging" else "AvgTimeToEmpty")
+    if status in ("Charging", "Discharging") and minutes and minutes < 65535:  # 65535: still working it out
+        bat["time_left"] = minutes * 60
+    design = props.get("DesignCapacity")
+    full = props.get("AppleRawMaxCapacity") or props.get("NominalChargeCapacity")
+    if design and full:
+        bat["health"] = 100 * full / design
+    bat["cycles"] = props.get("CycleCount")
+    volts, amps = props.get("Voltage"), signed(props.get("InstantAmperage", props.get("Amperage")))
+    if volts and amps:
+        bat["watts"] = abs(volts * amps) / 1e6  # mV × mA
+    if props.get("Temperature"):
+        bat["temp"] = props["Temperature"] / 100
+    return bat
 
 
 def mac_read_battery():
-    now = time.monotonic()
-    if _battery_cache[0] is None or now - _battery_cache[0] >= 30:
-        _battery_cache[:] = [now, mac_pmset_battery()]
-    return _battery_cache[1]
-
-
-def mac_pmset_battery():
-    """(percent, status) from pmset, or None without a battery."""
-    try:
-        out = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
-                             timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    # e.g. " -InternalBattery-0 (id=1234)	85%; discharging; 4:12 remaining present: true"
-    for line in out.splitlines():
-        if "InternalBattery" not in line or "%;" not in line:
-            continue
-        pct, state = line.split("%;", 1)
-        try:
-            cap = int(pct.split()[-1])
-        except (ValueError, IndexError):
-            continue
-        state = state.lower()
-        for key, status in (("discharging", "Discharging"), ("not charging", "Not charging"),
-                            ("charged", "Full"), ("charg", "Charging"), ("ac attached", "Not charging")):
-            if key in state:
-                return cap, status
-        return cap, "Unknown"
-    return None
+    batteries = io_services("AppleSmartBattery", io_properties)
+    return mac_battery_from(batteries[0]) if batteries else None
 
 
 def mac_read_uptime():
@@ -422,24 +1493,59 @@ def mac_read_cpu_model():
         return "CPU"
 
 
-def mac_read_processes():
-    """Return dict pid -> (name, cpu_ticks, rss_bytes)."""
+class RUsageInfoV2(ctypes.Structure):  # struct rusage_info_v2, <sys/resource.h>
+    _fields_ = [("ri_uuid", U8 * 16)] + [(name, U64) for name in (
+        "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups", "ri_pageins",
+        "ri_wired_size", "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime", "ri_proc_exit_abstime",
+        "ri_child_user_time", "ri_child_system_time", "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups",
+        "ri_child_pageins", "ri_child_elapsed_abstime", "ri_diskio_bytesread", "ri_diskio_byteswritten")]
+
+
+RUSAGE_INFO_V2 = 2
+_mac_names = {}  # pid -> (proc_name's name, the full one)
+
+
+def _mac_full_name(pid, short):
+    """A process's name in full: proc_name cuts it at 32 bytes ("Google Chrome Helper (Aperitif "), but its
+    executable's file is named in full."""
+    cached = _mac_names.get(pid)
+    if cached and cached[0] == short:
+        return cached[1]
+    full = short
+    if len(short.encode()) >= 31:
+        path = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        if _libc.proc_pidpath(pid, path, ctypes.sizeof(path)) > 0:
+            base = os.path.basename(path.value.decode(errors="replace"))
+            full = base if base.startswith(short.rstrip()) else short
+    _mac_names[pid] = (short, full)
+    return full
+
+
+def mac_read_processes(io=False):
+    """Like read_processes. The memory is the footprint, as Activity Monitor's Memory column shows it,
+    and the disk counts come along always. Other users' processes, such as root's daemons, are left out:
+    macOS lets only root read them."""
     n = _libc.proc_listallpids(None, 0)
     pids = (ctypes.c_int * (n + 100))()  # room for processes started meanwhile
     n = _libc.proc_listallpids(pids, ctypes.sizeof(pids))
     info, size = ProcTaskInfo(), ctypes.sizeof(ProcTaskInfo)
+    usage = RUsageInfoV2()
     name = ctypes.create_string_buffer(64)
     procs = {}
     for pid in pids[:max(n, 0)]:
-        # other users' processes (root's daemons, for one) refuse this without admin rights: skip them
         if _libc.proc_pidinfo(pid, PROC_PIDTASKINFO, 0, ctypes.byref(info), size) != size:
             continue
         if _libc.proc_name(pid, name, ctypes.sizeof(name)) <= 0:
             continue
         # CPU times come in the hardware timebase's ticks: to nanoseconds, then to Linux-style clock ticks
         ns = (info.pti_total_user + info.pti_total_system) * 1_000_000_000 // _TB_HZ
-        procs[pid] = (name.value.decode(errors="replace"), ns * CLK // 1_000_000_000,
-                      info.pti_resident_size)
+        memory, read, written = info.pti_resident_size, None, None
+        if _libc.proc_pid_rusage(pid, RUSAGE_INFO_V2, ctypes.byref(usage)) == 0:
+            memory, read, written = usage.ri_phys_footprint, usage.ri_diskio_bytesread, usage.ri_diskio_byteswritten
+        procs[pid] = (_mac_full_name(pid, name.value.decode(errors="replace")), ns * CLK // 1_000_000_000,
+                      memory, info.pti_threadnum, read, written)
+    for pid in [p for p in _mac_names if p not in procs]:
+        del _mac_names[pid]
     return procs
 
 
@@ -460,24 +1566,102 @@ if IS_MAC:
     _libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
                                    ctypes.c_int]
     _libc.proc_name.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     _HOST = _libc.mach_host_self()  # asked once: each call takes another reference on the port
     _TASK = ctypes.c_uint.in_dll(_libc, "mach_task_self_").value
     _VM_PAGE = ctypes.c_size_t.in_dll(_libc, "vm_kernel_page_size").value  # 16 KB on Apple Silicon
     # ticks per second of process CPU times: 24 MHz on Apple Silicon, 1 GHz (ns) on Intel. Not
     # mach_timebase_info, which says 1/1 under Rosetta although the times stay in 24 MHz ticks.
     _TB_HZ = mac_sysctl("hw.tbfrequency", ctypes.c_uint64()).value
+    _libc.processor_set_default.argtypes = [ctypes.c_uint, _UINT_P]
+    _libc.processor_set_statistics.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, _UINT_P]
+    PROCESSOR_SET_LOAD_INFO = 4  # <mach/processor_info.h>
+    _pset = ctypes.c_uint()
+    _libc.processor_set_default(_HOST, ctypes.byref(_pset))  # its name port, which anyone may ask
+    _PSET = _pset.value
+    # Intel Macs need the 64-bit-inode versions, which the SDK picks by these names; Apple silicon has
+    # only those, under the plain names
+    _getfsstat = getattr(_libc, "getfsstat$INODE64", None) or _libc.getfsstat
+    _getfsstat.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    _statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs
+    _statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+
+    _VP = ctypes.c_void_p
+    _objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    _objc.objc_getClass.restype = _objc.sel_registerName.restype = _objc.objc_autoreleasePoolPush.restype = _VP
+    _objc.objc_getClass.argtypes = _objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    _objc.objc_autoreleasePoolPop.argtypes = [_VP]
+    _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    for fn, res, args in (
+            ("CFRelease", None, [_VP]), ("CFGetTypeID", ctypes.c_ulong, [_VP]),
+            ("CFStringCreateWithCString", _VP, [_VP, ctypes.c_char_p, ctypes.c_uint32]),
+            ("CFStringGetLength", ctypes.c_long, [_VP]),
+            ("CFStringGetMaximumSizeForEncoding", ctypes.c_long, [ctypes.c_long, ctypes.c_uint32]),
+            ("CFStringGetCString", ctypes.c_bool, [_VP, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]),
+            ("CFNumberIsFloatType", ctypes.c_bool, [_VP]),
+            ("CFNumberGetValue", ctypes.c_bool, [_VP, ctypes.c_int, _VP]),
+            ("CFBooleanGetValue", ctypes.c_bool, [_VP]),
+            ("CFDataGetLength", ctypes.c_long, [_VP]), ("CFDataGetBytePtr", _VP, [_VP]),
+            ("CFArrayGetCount", ctypes.c_long, [_VP]), ("CFArrayGetValueAtIndex", _VP, [_VP, ctypes.c_long]),
+            ("CFDictionaryGetCount", ctypes.c_long, [_VP]),
+            ("CFDictionaryGetKeysAndValues", None, [_VP, _VP, _VP]),
+            ("CFNumberCreate", _VP, [_VP, ctypes.c_int, _VP]),
+            ("CFDictionaryCreateMutable", _VP, [_VP, ctypes.c_long, _VP, _VP]),
+            ("CFDictionarySetValue", None, [_VP, _VP, _VP])):
+        getattr(_cf, fn).restype, getattr(_cf, fn).argtypes = res, args
+    _CF_DICT_CALLBACKS = [ctypes.addressof(ctypes.c_char.in_dll(_cf, name)) for name in
+                          ("kCFTypeDictionaryKeyCallBacks", "kCFTypeDictionaryValueCallBacks")]
+    _CF_TYPES = {name: getattr(_cf, f"CF{name.capitalize()}GetTypeID")() for name in
+                 ("string", "number", "boolean", "data", "array", "dictionary")}
+    for fn, res, args in (
+            ("IOServiceMatching", _VP, [ctypes.c_char_p]),
+            ("IOServiceGetMatchingServices", ctypes.c_int, [ctypes.c_uint, _VP, _UINT_P]),
+            ("IOServiceGetMatchingService", ctypes.c_uint, [ctypes.c_uint, _VP]),
+            ("IOIteratorNext", ctypes.c_uint, [ctypes.c_uint]), ("IOObjectRelease", ctypes.c_int, [ctypes.c_uint]),
+            ("IORegistryEntryFromPath", ctypes.c_uint, [ctypes.c_uint, ctypes.c_char_p]),
+            ("IORegistryEntryGetChildIterator", ctypes.c_int, [ctypes.c_uint, ctypes.c_char_p, _UINT_P]),
+            ("IORegistryEntryCreateCFProperty", _VP, [ctypes.c_uint, _VP, _VP, ctypes.c_uint32]),
+            ("IORegistryEntryCreateCFProperties", ctypes.c_int,
+             [ctypes.c_uint, ctypes.POINTER(_VP), _VP, ctypes.c_uint32]),
+            ("IORegistryEntrySearchCFProperty", _VP, [ctypes.c_uint, ctypes.c_char_p, _VP, _VP, ctypes.c_uint32]),
+            ("IOServiceOpen", ctypes.c_int, [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint32, _UINT_P]),
+            ("IOConnectCallStructMethod", ctypes.c_int,
+             [ctypes.c_uint, ctypes.c_uint32, _VP, ctypes.c_size_t, _VP, ctypes.POINTER(ctypes.c_size_t)]),
+            # the HID event system's, which Apple doesn't publish; Stats and macmon read the sensors this way
+            ("IOHIDEventSystemClientCreate", _VP, [_VP]),
+            ("IOHIDEventSystemClientSetMatching", ctypes.c_int, [_VP, _VP]),
+            ("IOHIDEventSystemClientCopyServices", _VP, [_VP]),
+            ("IOHIDServiceClientCopyProperty", _VP, [_VP, _VP]),
+            ("IOHIDServiceClientCopyEvent", _VP, [_VP, ctypes.c_int64, ctypes.c_int32, ctypes.c_int64]),
+            ("IOHIDEventGetFloatValue", ctypes.c_double, [_VP, ctypes.c_int32])):
+        getattr(_iokit, fn).restype, getattr(_iokit, fn).argtypes = res, args
 
     read_cpu_times = mac_read_cpu_times
+    read_cpu_clock = lambda: None  # noqa: E731 - only powermetrics, as root, can tell on a Mac
+    read_core_kinds = mac_read_core_kinds
+    read_smt = mac_read_smt
+    read_task_counts = mac_read_task_counts
     read_meminfo = mac_read_meminfo
-    read_net_bytes = mac_read_net_bytes
-    read_cpu_temp = mac_read_cpu_temp
+    read_memory_pressure = mac_read_memory_pressure
+    read_swap_bytes = mac_read_swap_bytes
+    read_disk_io = mac_read_disk_io
+    disk_label = mac_disk_label
+    read_volumes = mac_read_volumes
+    read_interfaces = mac_read_interfaces
+    read_link_speeds = mac_read_link_speeds
+    read_gateway = mac_read_gateway
+    read_wifi = mac_read_wifi
+    read_gpus = mac_read_gpus
+    read_sensors = mac_read_sensors
     read_battery = mac_read_battery
     read_uptime = mac_read_uptime
     read_os_name = mac_read_os_name
     read_cpu_model = mac_read_cpu_model
     read_processes = mac_read_processes
     if os.path.isdir(MAC_DATA_VOLUME):  # "/" is the small read-only system volume
-        DISK_PATH, DISK_TITLE = MAC_DATA_VOLUME, "Disk"
+        DISK_PATH = MAC_DATA_VOLUME
     DISK_UNIT = 1000  # as Finder and System Settings count disks (memory stays in 1024s, as Activity Monitor)
 
 
@@ -485,9 +1669,9 @@ def human_bytes(n, per_sec=False, base=1024):
     units = ["B", "KB", "MB", "GB", "TB"]
     n = float(n)
     for u in units:
-        if n < base or u == units[-1]:
-            s = f"{n:.0f} {u}" if u in ("B", "KB") else f"{n:.1f} {u}"
-            return s + ("/s" if per_sec else "")
+        digits = 0 if u in ("B", "KB") else 1
+        if round(n, digits) < base or u == units[-1]:  # 1023.7 B is "1 KB", not "1024 B"
+            return f"{n:.{digits}f} {u}" + ("/s" if per_sec else "")
         n /= base
 
 
@@ -545,6 +1729,12 @@ def format_size(n, base=1000):
     if n >= 100 or text.endswith(".0"):
         text = f"{n:.0f}"
     return f"{text} {units[i]}"
+
+
+def format_duration(seconds):
+    """1 h 20 min, or 45 min."""
+    minutes = round(seconds / 60)
+    return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
 
 
 def format_ghz(hz):
@@ -945,16 +2135,10 @@ def linux_disks():
     for path in sorted(glob.glob(f"{SYSFS}/block/*")):
         name = os.path.basename(path)
         size = (_int(_read(path + "/size")) or 0) * 512  # in 512-byte sectors, whatever the disk's own
-        if not size or name.startswith(("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "drbd")) \
-                or re.search(r"boot\d|rpmb|^nvme\d+c\d+", name):  # eMMC's hidden parts, NVMe's paths
+        if not size or not is_disk(name):
             continue
         real, dev = os.path.realpath(path), path + "/device"
-        model = " ".join((_read(dev + "/model") or _read(dev + "/name") or "").split())
-        vendor = (_read(dev + "/vendor") or "").strip()  # SCSI's, such as "SanDisk"; a number on virtio
-        if model and vendor and vendor.upper() not in ("ATA", "NVME") and not vendor.startswith("0x") \
-                and not model.lower().startswith(vendor.lower()):
-            model = f"{vendor} {model}"
-        disk = {"model": model or name, "size": size, "internal": _read(path + "/removable") != "1"}
+        disk = {"model": linux_disk_model(path) or name, "size": size, "internal": _read(path + "/removable") != "1"}
         if name.startswith("nvme"):
             pci_dev = os.path.realpath(dev + "/device")
             disk["kind"] = "NVMe SSD"
@@ -1561,16 +2745,52 @@ def _write_test(path, block, size, seconds, direct):
 
 
 # ---------------------------------------------------------------- widgets
-class CpuGraph(Gtk.DrawingArea):
+def squeeze(values, points, peak):
+    """values (oldest first; None before there was a reading) as at most `points` numbers, each standing
+    for a stretch of them: its peak, or its average. None where a stretch has no reading."""
+    n = len(values)
+    if n <= points:
+        return list(values)
+    out = []
+    for i in range(points):
+        part = [v for v in values[i * n // points:(i + 1) * n // points] if v is not None]
+        out.append((max(part) if peak else sum(part) / len(part)) if part else None)
+    return out
+
+
+def graph_top(peak):
+    """The top of a speed graph: a round number of bytes per second at or above peak (1, 2 or 5 times a
+    power of ten, in KB, MB or GB), and at least 1 KB/s, so a quiet line stays near the bottom."""
+    peak = max(peak, 1024.0)
+    unit = 1024 ** min(int(math.log(peak, 1024)), 4)
+    for times in (1, 2, 5, 10, 20, 50, 100, 200, 500):
+        if peak <= times * unit:
+            return times * unit
+    return 1024 * unit
+
+
+# the graph's two lines: (fill's top colour, line's colours from oldest to newest, newest value's dot)
+GRAPH_STYLES = (
+    ((0.49, 0.36, 1.0, 0.42), ((0, 0.13, 0.72, 0.95), (0.55, 0.47, 0.35, 1.0), (1, 0.93, 0.29, 0.60)),
+     (0.93, 0.29, 0.60)),  # violet fill, a cyan line through violet to pink
+    ((0.98, 0.66, 0.20, 0.24), ((0, 0.98, 0.80, 0.27), (1, 0.98, 0.48, 0.20)),
+     (0.98, 0.48, 0.20)),  # amber fill, a yellow line to orange
+)
+
+
+class HistoryGraph(Gtk.DrawingArea):
+    """One reading over time, such as the processor's use, or two (a speed in and out), the newest at the
+    right. The caller gives the values already squeezed to the width, and the value at the top."""
+
     def __init__(self):
         super().__init__()
-        self.values = [0.0] * HISTORY
+        self.series, self.top = [[]], 100.0
         self.set_content_height(110)
         self.set_hexpand(True)
         self.set_draw_func(self._draw)
 
-    def push(self, v):
-        self.values = self.values[1:] + [v]
+    def show(self, series, top):
+        self.series, self.top = series, top or 1.0
         self.queue_draw()
 
     def _draw(self, area, cr, w, h):
@@ -1585,37 +2805,44 @@ class CpuGraph(Gtk.DrawingArea):
         cr.stroke()
 
         pad = 5  # room for the dot on the newest value
-        step = max(w - pad, 1) / (HISTORY - 1)
-        pts = [(i * step, h - (v / 100) * (h - 2 * pad) - pad) for i, v in enumerate(self.values)]
-        # filled area: violet fading to clear, under a smooth curve
-        self._curve(cr, pts)
-        cr.line_to(pts[-1][0], h)
-        cr.line_to(0, h)
-        cr.close_path()
-        fill = cairo.LinearGradient(0, 0, 0, h)
-        fill.add_color_stop_rgba(0, 0.49, 0.36, 1.0, 0.42)
-        fill.add_color_stop_rgba(1, 0.24, 0.70, 1.0, 0.0)
-        cr.set_source(fill)
-        cr.fill()
-        # line: cyan for old values through violet to pink for the newest
-        self._curve(cr, pts)
-        line = cairo.LinearGradient(0, 0, w, 0)
-        line.add_color_stop_rgb(0, 0.13, 0.72, 0.95)
-        line.add_color_stop_rgb(0.55, 0.47, 0.35, 1.0)
-        line.add_color_stop_rgb(1, 0.93, 0.29, 0.60)
-        cr.set_source(line)
-        cr.set_line_width(2.5)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.stroke()
-        # newest value: a dot with a soft halo
-        x, y = pts[-1]
-        cr.arc(x, y, 5, 0, math.tau)
-        cr.set_source_rgba(0.93, 0.29, 0.60, 0.25)
-        cr.fill()
-        cr.arc(x, y, 2.5, 0, math.tau)
-        cr.set_source_rgb(0.93, 0.29, 0.60)
-        cr.fill()
+        for values, (fill_rgba, line_stops, dot) in reversed(list(zip(self.series, GRAPH_STYLES))):
+            first = next((i for i, v in enumerate(values) if v is not None), None)
+            if first is None or len(values) < 2:
+                continue
+            # the line starts where the readings do: before Pulse started there were none
+            step = max(w - pad, 1) / (len(values) - 1)
+            pts = [(i * step, h - min(max(values[i] or 0, 0) / self.top, 1) * (h - 2 * pad) - pad)
+                   for i in range(first, len(values))]
+            if len(pts) < 2:
+                pts.insert(0, (pts[0][0] - step, pts[0][1]))
+            # filled area fading to clear, under a smooth curve
+            self._curve(cr, pts)
+            cr.line_to(pts[-1][0], h)
+            cr.line_to(pts[0][0], h)
+            cr.close_path()
+            fill = cairo.LinearGradient(0, 0, 0, h)
+            fill.add_color_stop_rgba(0, *fill_rgba)
+            fill.add_color_stop_rgba(1, *fill_rgba[:3], 0.0)
+            cr.set_source(fill)
+            cr.fill()
+            # the line, from old values to the newest
+            self._curve(cr, pts)
+            line = cairo.LinearGradient(0, 0, w, 0)
+            for stop in line_stops:
+                line.add_color_stop_rgb(*stop)
+            cr.set_source(line)
+            cr.set_line_width(2.5)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.stroke()
+            # newest value: a dot with a soft halo
+            x, y = pts[-1]
+            cr.arc(x, y, 5, 0, math.tau)
+            cr.set_source_rgba(*dot, 0.25)
+            cr.fill()
+            cr.arc(x, y, 2.5, 0, math.tau)
+            cr.set_source_rgb(*dot)
+            cr.fill()
 
     @staticmethod
     def _curve(cr, pts):
@@ -1630,38 +2857,195 @@ class CpuGraph(Gtk.DrawingArea):
             cr.curve_to(x0 + t, y0 + m[i] * t, x1 - t, y1 - m[i + 1] * t, x1, y1)
 
 
-def stat_card(title, icon):
-    """A rounded card with a title, a big value, a progress bar and a subtitle."""
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    box.add_css_class("card")
-    box.add_css_class("glass")
-    box.add_css_class("stat-card")
-    head = Gtk.Box(spacing=8)
-    img = Gtk.Image.new_from_icon_name(icon)
-    img.add_css_class("dim-label")
-    lbl = Gtk.Label(label=title, xalign=0)
-    lbl.add_css_class("heading")
-    lbl.add_css_class("dim-label")
-    head.append(img)
-    head.append(lbl)
-    value = Gtk.Label(label="—", xalign=0)
-    value.add_css_class("title-1")
-    bar = Gtk.LevelBar(min_value=0, max_value=1)
-    bar.add_offset_value("low", 0.6)
-    bar.add_offset_value("high", 0.85)
-    bar.add_offset_value("full", 1.0)
-    sub = Gtk.Label(label="", xalign=0)
-    sub.add_css_class("caption")
-    sub.add_css_class("dim-label")
-    for w in (head, value, bar, sub):
-        box.append(w)
-    return box, value, bar, sub
+class ResourceCard(Gtk.Box):
+    """A glass card for one part of the computer: its icon and name with the reading now, a line under
+    them, a graph of the reading over time, then details. With two readings in the graph (such as in and
+    out), each value at the top gets its line's coloured dot."""
+
+    def __init__(self, title, icon, values=1, graph=True):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for cls in ("card", "glass", "big-section"):
+            self.add_css_class(cls)
+        head = Gtk.Box(spacing=8)
+        img = Gtk.Image.new_from_icon_name(icon)
+        img.add_css_class("dim-label")
+        self.title = Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.title.add_css_class("heading")
+        head.append(img)
+        head.append(self.title)
+        self.values = []
+        for i in range(values):
+            if values > 1:
+                dot = Gtk.Label(label="●", margin_start=6)
+                dot.add_css_class(f"series-{'ab'[i]}")
+                head.append(dot)
+            value = Gtk.Label(label="—")
+            value.add_css_class("title-2" if values == 1 else "title-4")
+            value.add_css_class("numeric")
+            head.append(value)
+            self.values.append(value)
+        self.sub = Gtk.Label(xalign=0, wrap=True)
+        self.sub.add_css_class("dim-label")
+        self.graph = HistoryGraph()
+        self.scale = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START, margin_start=2)
+        self.scale.add_css_class("caption")
+        self.scale.add_css_class("dim-label")
+        overlay = Gtk.Overlay(child=self.graph, margin_top=4)
+        overlay.add_overlay(self.scale)
+        overlay.set_visible(graph)
+        self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
+        for w in (head, self.sub, overlay, self.details):
+            self.append(w)
+
+    def show_graph(self, series, top=100.0, scale=None):
+        self.graph.show(series, top)
+        self.scale.set_label(scale or "")
+        self.scale.set_visible(bool(scale))
+
+
+class InfoRow(Gtk.Box):
+    """A line in a card's details: a name with a note under it, a value at the right, and if asked a
+    level bar across the bottom."""
+
+    def __init__(self, bar=False):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        line = Gtk.Box(spacing=12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
+        self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.note = Gtk.Label(xalign=0, wrap=True)
+        self.note.add_css_class("caption")
+        self.note.add_css_class("dim-label")
+        text.append(self.title)
+        text.append(self.note)
+        self.value = Gtk.Label(xalign=1, valign=Gtk.Align.CENTER, justify=Gtk.Justification.RIGHT)
+        self.value.add_css_class("numeric")
+        line.append(text)
+        line.append(self.value)
+        self.append(line)
+        self.bar = None
+        if bar:
+            self.bar = Gtk.LevelBar(min_value=0, max_value=1)
+            self.bar.add_offset_value("low", 0.6)
+            self.bar.add_offset_value("high", 0.85)
+            self.bar.add_offset_value("full", 1.0)
+            self.append(self.bar)
+
+    def set(self, title, note="", value="", level=None):
+        self.title.set_label(title)
+        self.note.set_label(note or "")
+        self.note.set_visible(bool(note))
+        self.value.set_label(value or "")
+        if self.bar is not None:
+            self.bar.set_value(min(max(level or 0, 0), 1))
+
+
+class Facts(Gtk.FlowBox):
+    """Small readings side by side, each a caption over its value, wrapping onto more lines when the card
+    is narrow."""
+
+    def __init__(self):
+        super().__init__(selection_mode=Gtk.SelectionMode.NONE, column_spacing=22, row_spacing=8,
+                         min_children_per_line=2, max_children_per_line=8)
+        self.add_css_class("facts")
+        self.keys, self.cells = [], []  # captions; (box, value label) for each
+
+    def set(self, items):
+        """items: (caption, value[, tooltip[, colour]]) for each reading, in order. A colour ("#rrggbb")
+        puts a dot of it before the caption, to tell a StackBar's parts apart."""
+        if [item[0] for item in items] != self.keys:
+            while self.get_first_child():
+                self.remove(self.get_first_child())
+            self.keys, self.cells = [item[0] for item in items], []
+            for item in items:
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                text = GLib.markup_escape_text(item[0])
+                colour = item[3] if len(item) > 3 else None
+                caption = Gtk.Label(xalign=0, use_markup=True,
+                                    label=f'<span foreground="{colour}">●</span> {text}' if colour else text)
+                caption.add_css_class("caption")
+                caption.add_css_class("dim-label")
+                value = Gtk.Label(xalign=0)
+                value.add_css_class("numeric")
+                box.append(caption)
+                box.append(value)
+                self.append(box)
+                box.get_parent().set_focusable(False)  # nothing to do there: Tab goes past
+                self.cells.append((box, value))
+        for (box, value), item in zip(self.cells, items):
+            value.set_label(item[1])
+            box.set_tooltip_text(item[2] if len(item) > 2 else None)
+        self.set_visible(bool(items))
+
+
+def hex_rgb(colour):
+    """"#rrggbb" as cairo's (red, green, blue), each from 0 to 1."""
+    return tuple(int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+# the colours of what memory holds, on the Memory card's bar and its legend
+PART_COLOURS = {"App": "#7c5cff", "In use": "#7c5cff", "Wired": "#ed4a99", "Compressed": "#f5a524",
+                "Cached files": "#20b8a5", "Cache": "#20b8a5"}
+
+
+class StackBar(Gtk.DrawingArea):
+    """A rounded bar split into coloured parts, such as what memory holds; what's left stays empty."""
+
+    def __init__(self):
+        super().__init__(content_height=10, hexpand=True)
+        self.parts = []  # (share of the whole, "#rrggbb")
+        self.set_draw_func(self._draw)
+
+    def show(self, parts):
+        self.parts = parts
+        self.queue_draw()
+
+    def _draw(self, area, cr, w, h):
+        r = h / 2
+        cr.arc(r, r, r, math.pi / 2, 3 * math.pi / 2)
+        cr.arc(w - r, r, r, -math.pi / 2, math.pi / 2)
+        cr.close_path()
+        color = self.get_color()
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.12)  # the empty trough
+        cr.fill_preserve()
+        cr.clip()
+        x = 0.0
+        for share, colour in self.parts:
+            width = min(max(share, 0), 1) * w
+            cr.rectangle(x, 0, width, h)
+            cr.set_source_rgb(*hex_rgb(colour))
+            cr.fill()
+            x += width
+
+
+class RowList(Gtk.Box):
+    """InfoRows for a list that changes, such as the disks or the network connections: rows are kept by
+    key, so a row that stays only gets its new text."""
+
+    def __init__(self, bar=False, spacing=10):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+        self.bar = bar
+        self.rows = {}
+
+    def sync(self, items):
+        """items: (key, title, note, value[, level]) for each row, in order."""
+        keys = [item[0] for item in items]
+        if keys != list(self.rows):
+            while self.get_first_child():
+                self.remove(self.get_first_child())
+            self.rows = {key: self.rows.get(key) or InfoRow(self.bar) for key in keys}
+            for row in self.rows.values():
+                self.append(row)
+        for key, *args in items:
+            self.rows[key].set(*args)
+        self.set_visible(bool(items))
 
 
 CSS = b"""
-.stat-card { padding: 18px; }
 .big-section { padding: 18px; }
 .core-label { font-size: 0.8em; }
+/* the dots that tell a graph's two lines apart, in their colours */
+.series-a { color: #ed4a99; }
+.series-b { color: #fa7a33; }
 
 /* Glass: GTK has no backdrop blur, so the window gets a soft colourful backdrop and the cards are
    frosted panes on top of it. The window carries .pulse, plus .dark while the system is dark. */
@@ -1716,6 +3100,21 @@ window.pulse.dark {
   border-bottom-left-radius: 20px;
   border-bottom-right-radius: 20px;
 }
+
+/* the Apps page's table: rows on the glass, not on a solid sheet */
+.pulse columnview.apps-table, .pulse columnview.apps-table > listview,
+.pulse columnview.apps-table > header { background-color: transparent; }
+.pulse columnview.apps-table > header { border-bottom: 1px solid rgba(52, 40, 130, 0.10); }
+.pulse.dark columnview.apps-table > header { border-bottom-color: rgba(255, 255, 255, 0.10); }
+.pulse columnview.apps-table > listview > row { padding-top: 2px; padding-bottom: 2px; }
+/* the record button: red while recording */
+.pulse button.record-btn:checked { color: #ff4f5e; }
+
+/* the number columns sort the biggest first, so their arrow points down for it */
+.pulse columnview.apps-table > header > button:not(:first-child) sort-indicator.ascending {
+  -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); }
+.pulse columnview.apps-table > header > button:not(:first-child) sort-indicator.descending {
+  -gtk-icon-source: -gtk-icontheme("pan-up-symbolic"); }
 
 /* dimmed text stays readable on the glass */
 .pulse .dim-label, .pulse .dimmed, .pulse row label.subtitle { opacity: 0.75; }
@@ -2007,6 +3406,918 @@ class ZoomLayout(Gtk.LayoutManager):
         child.allocate(w, h, -1, None if zoom == 1 else Gsk.Transform.new().scale(zoom, zoom))
 
 
+class Worker:
+    """Readings too slow for the window's second, such as those that run a command: a thread of their
+    own takes each as often as it's worth, and the window shows the latest. It only reads; it never
+    touches the window."""
+
+    def __init__(self):
+        self.latest = {}  # name -> the latest reading, once taken
+        self.jobs = []
+        self.showing = set()  # the page on screen: some readings are only worth taking for it
+        self._wake = threading.Event()
+
+    def add(self, name, every, read, page=None):
+        """Take read() every so many seconds, or only while page is on screen."""
+        self.jobs.append({"name": name, "every": every, "read": read, "page": page, "due": 0.0, "failed": False})
+
+    def start(self):
+        threading.Thread(target=self._run, name="pulse-worker", daemon=True).start()
+
+    def show(self, page):
+        """Say which page is on screen, so that its readings start at once."""
+        self.showing = {page}
+        self._wake.set()
+
+    def _run(self):
+        while True:
+            for job in self.jobs:
+                if job["due"] > time.monotonic() or (job["page"] and job["page"] not in self.showing):
+                    continue
+                try:
+                    self.latest[job["name"]] = job["read"]()
+                except Exception as e:  # each comes from a different place, with its own surprises
+                    if not job["failed"]:  # once is enough to tell
+                        print(f"Pulse: couldn't read the {job['name']}: {e!r}", file=sys.stderr)
+                    job["failed"] = True
+                    self.latest[job["name"]] = None
+                job["due"] = time.monotonic() + job["every"]
+            self._wake.wait(0.5)
+            self._wake.clear()
+
+
+class AppTraffic:
+    """Each app's network traffic on a Mac, from nettop: {pid: (bytes/s received, sent)}. nettop counts
+    since each app opened its connections, so the speeds come from two readings' difference."""
+
+    def __init__(self):
+        self.prev = (None, {})
+
+    def read(self):
+        now, totals = time.monotonic(), {}
+        text = _run("/usr/bin/nettop", "-P", "-L", "1", "-x", "-J", "bytes_in,bytes_out", timeout=10)
+        for line in text.splitlines()[1:]:
+            fields = line.split(",")  # "Google Chrome H.1234,5678,910,"
+            if len(fields) < 3:
+                continue
+            pid, received, sent = fields[0].rpartition(".")[2], fields[1], fields[2]
+            if pid.isdigit() and received.isdigit() and sent.isdigit():
+                totals[int(pid)] = (int(received), int(sent))
+        then, before = self.prev
+        self.prev = (now, totals)
+        if then is None:
+            return {}
+        dt = max(now - then, 1e-3)
+        return {pid: (max(r - before[pid][0], 0) / dt, max(s - before[pid][1], 0) / dt)
+                for pid, (r, s) in totals.items() if pid in before}
+
+
+class Sampler:
+    """Takes the readings once a second, works out rates from how much each counter grew since the last
+    time, and keeps the last hour of the graphed ones."""
+
+    GRAPHED = ("cpu", "mem", "gpu", "net_in", "net_out", "disk_read", "disk_write", "battery")
+
+    def __init__(self):
+        self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
+        self.apps_shown = False  # whether the Apps page shows: then each process's disk traffic is read too
+        self.prev = self._counters()
+        self.space = (-math.inf, [])  # (when read, each volume's space): read every few seconds
+        self.net_session = [0.0, 0.0]  # bytes received and sent since Pulse started
+        self.worker = worker = Worker()
+        worker.add("addresses", 5, read_addresses)
+        worker.add("router", 15, read_gateway)
+        # only the router is asked, and only while the Live page shows
+        worker.add("ping", 5, lambda: ping_ms(worker.latest["router"][0]) if worker.latest.get("router") else None,
+                   page="live")
+        worker.add("wifi", 3, read_wifi, page="live")
+        worker.add("link speeds", 30, lambda: read_link_speeds(self.prev["net"]))
+        worker.add("graphics", 1 if IS_MAC else 2, read_gpus)  # Linux's may look through every app's files
+        worker.add("sensors", 5, read_sensors)  # some take tens of ms, as Apple silicon's
+        worker.add("battery", 10, read_battery)
+        if IS_MAC:
+            worker.add("port names", 60, mac_port_names)
+            worker.add("app network", 2, AppTraffic().read, page="apps")
+        worker.start()
+
+    def _counters(self):
+        return {"time": time.monotonic(), "cpu": read_cpu_times(), "net": read_interfaces(),
+                "procs": read_processes(io=self.apps_shown), "swap": _safe("swap traffic", read_swap_bytes, (0, 0)),
+                "disks": _safe("disk traffic", read_disk_io, {})}
+
+    def read(self):
+        """This second's readings, as a dict."""
+        cur, prev = self._counters(), self.prev
+        self.prev = cur
+        dt = max(cur["time"] - prev["time"], 1e-3)
+        s = {"time": time.time(), "dt": dt}
+
+        usages = []
+        for (pi, pt, *_), (ci, ct, *_) in zip(prev["cpu"], cur["cpu"]):
+            total = ct - pt
+            usages.append(0.0 if total <= 0 else 100 * (1 - (ci - pi) / total))
+        s["cpu"], s["cores"] = usages[0], usages[1:]
+        # where the time went: running apps (user), the kernel (system), waiting for disks, or taken by the
+        # host of this virtual machine (steal)
+        a, b = prev["cpu"][0], cur["cpu"][0]
+        span = max(b[1] - a[1], 1)
+        s["cpu_user"], s["cpu_system"], s["cpu_iowait"], s["cpu_steal"] = (
+            max(b[i] - a[i], 0) * 100 / span for i in (2, 3, 4, 5))
+        s["clock"] = read_cpu_clock()
+        s["load"] = read_load()
+        s["tasks"] = read_task_counts()
+
+        mi = read_meminfo()
+        s["mem_total"] = total = mi.get("MemTotal", 1)
+        s["mem_used"] = total - mi.get("MemAvailable", 0)
+        s["mem"] = 100 * s["mem_used"] / total
+        s["swap_total"] = mi.get("SwapTotal", 0)
+        s["swap_used"] = s["swap_total"] - mi.get("SwapFree", 0)
+        s["mem_parts"] = memory_parts(mi)
+        s["mem_free"] = max(total - sum(part[1] for part in s["mem_parts"]), 0)
+        s["pressure"] = _safe("memory pressure", read_memory_pressure, None)
+        s["swap_in"], s["swap_out"] = (max(c - p, 0) / dt for p, c in zip(prev["swap"], cur["swap"]))
+
+        nets = {}
+        for name, (rx, tx, kind) in cur["net"].items():
+            old = prev["net"].get(name)
+            nets[name] = {"kind": kind, "in": max(rx - old[0], 0) / dt if old else 0.0,
+                          "out": max(tx - old[1], 0) / dt if old else 0.0}
+        s["counted"] = counted = hardware_ifaces(cur["net"])
+        s["nets"] = nets
+        s["net_in"] = sum(nets[n]["in"] for n in counted)
+        s["net_out"] = sum(nets[n]["out"] for n in counted)
+        self.net_session[0] += s["net_in"] * dt
+        self.net_session[1] += s["net_out"] * dt
+        s["net_session"] = tuple(self.net_session)
+        latest = self.worker.latest
+        s["addresses"] = latest.get("addresses") or {}
+        s["router"] = latest.get("router")
+        # ms; None: no answer; False: no ping command; "asking" until the first answer
+        s["ping"] = latest["ping"] if "ping" in latest else "asking"
+        s["wifi"] = latest.get("wifi")
+        s["link_speeds"] = latest.get("link speeds") or {}
+        s["port_names"] = latest.get("port names") or {}
+        s["gpus"] = latest.get("graphics") or []
+        s["gpu"] = max((g["busy"] for g in s["gpus"]), default=None)  # the busiest's, for the graph
+        s["sensors"] = latest.get("sensors") or {}
+        s["temp"] = s["sensors"].get("cpu")
+        s["battery_info"] = latest.get("battery")
+        s["battery"] = s["battery_info"] and s["battery_info"]["percent"]
+
+        disks = {}
+        for name, (read, written, busy) in cur["disks"].items():
+            old = prev["disks"].get(name)
+            disks[name] = {"read": max(read - old[0], 0) / dt if old else 0.0,
+                           "write": max(written - old[1], 0) / dt if old else 0.0,
+                           # ms busy in the last second's 1000: a share, as iostat's %util
+                           "busy": min(max(busy - old[2], 0) / (10 * dt), 100) if old and busy is not None else None}
+        s["disks"] = disks
+        s["disk_read"] = sum(d["read"] for d in disks.values())
+        s["disk_write"] = sum(d["write"] for d in disks.values())
+        if cur["time"] - self.space[0] >= 5:
+            self.space = (cur["time"], _safe("volumes", read_volumes, [])
+                          or _safe("disk space", disk_path_volume, []))
+        s["volumes"] = self.space[1]
+        s["uptime"] = read_uptime()
+
+        # each process: its share of the whole processor since the last reading, and its disk traffic
+        ncores = max(len(usages) - 1, 1)
+        procs = []
+        for pid, (name, ticks, memory, threads, read, written) in cur["procs"].items():
+            old = prev["procs"].get(pid)
+            same = old is not None and old[0] == name  # not a new process given an old one's pid
+            disk = None
+            if read is not None and same and old[4] is not None:
+                disk = (max(read - old[4], 0) + max(written - old[5], 0)) / dt
+            procs.append((pid, name, 100 * (max(ticks - old[1], 0) / CLK) / dt / ncores if same else 0.0,
+                          memory, threads, disk))
+        s["procs"] = procs
+        s["app_net"] = self.worker.latest.get("app network") or {}
+
+        for key in self.GRAPHED:
+            self.history[key].append(s[key])
+        return s
+
+
+MAC_FILES_PRIVACY = "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+
+
+def record_folder():
+    """Where recordings go: a Pulse folder in Documents."""
+    documents = (GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)
+                 or os.path.join(GLib.get_home_dir(), "Documents"))
+    return os.path.join(documents, "Pulse")
+
+
+def _cell(value, digits=0):
+    return "" if value is None else f"{value:.{digits}f}"
+
+
+# what a recording keeps of each second's readings: (column heading, the cell); plain numbers, so a
+# spreadsheet can chart them
+RECORD_COLUMNS = (
+    ("Time", lambda s: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s["time"]))),
+    ("CPU %", lambda s: _cell(s["cpu"], 1)),
+    ("Memory %", lambda s: _cell(s["mem"], 1)),
+    ("Memory in use (bytes)", lambda s: _cell(s["mem_used"])),
+    ("Swap in use (bytes)", lambda s: _cell(s["swap_used"])),
+    ("GPU %", lambda s: _cell(s["gpu"], 1)),
+    ("Received (bytes/s)", lambda s: _cell(s["net_in"])),
+    ("Sent (bytes/s)", lambda s: _cell(s["net_out"])),
+    ("Disk read (bytes/s)", lambda s: _cell(s["disk_read"])),
+    ("Disk written (bytes/s)", lambda s: _cell(s["disk_write"])),
+    ("Load (1 min)", lambda s: _cell(s["load"] and s["load"][0], 2)),
+    ("Processor temperature (C)", lambda s: _cell(s["temp"], 1)),
+    ("Battery %", lambda s: _cell(s["battery"])),
+)
+
+
+class Recorder:
+    """Writes each second's main readings to a CSV file, one row a second. Each row is written out at
+    once, so a recording keeps everything up to the moment Pulse quits, however it quits."""
+
+    def __init__(self):
+        self.file = None
+
+    def start(self):
+        """Open a new file in record_folder(); OSError says why it couldn't."""
+        folder = record_folder()
+        os.makedirs(folder, exist_ok=True)
+        name = time.strftime("Pulse %Y-%m-%d %H.%M.%S")
+        for n in itertools.count(1):
+            self.path = os.path.join(folder, f"{name}.csv" if n == 1 else f"{name} ({n}).csv")
+            try:
+                self.file = open(self.path, "x", newline="", encoding="utf-8")  # never over another file
+                break
+            except FileExistsError:
+                continue
+        try:
+            self.writer = csv.writer(self.file)
+            self.writer.writerow([heading for heading, _ in RECORD_COLUMNS])
+            self.file.flush()
+        except OSError:  # a full disk, say: no recording at all, rather than one that can't be written
+            self.stop()
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            raise
+        self.started = time.monotonic()
+
+    def write(self, s):
+        self.writer.writerow([cell(s) for _, cell in RECORD_COLUMNS])
+        self.file.flush()
+
+    def stop(self):
+        """Close the file: (its path, how many seconds it recorded)."""
+        try:
+            self.file.close()
+        except OSError:
+            pass
+        self.file = None
+        return self.path, time.monotonic() - getattr(self, "started", time.monotonic())
+
+
+def reveal(path):
+    """Show a file in Finder, or in the file manager."""
+    if IS_MAC:
+        subprocess.Popen(["/usr/bin/open", "-R", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    def done(launcher, result):
+        try:
+            launcher.open_containing_folder_finish(result)
+        except GLib.Error:  # no file manager answers: open the folder in whatever opens folders
+            try:
+                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(os.path.dirname(path)).get_uri(), None)
+            except GLib.Error:
+                pass  # nothing opens folders here
+    Gtk.FileLauncher(file=Gio.File.new_for_path(path)).open_containing_folder(None, None, done)
+
+
+class LivePage(Gtk.ScrolledWindow):
+    """The Live page: a card for each part of the computer with its reading now and a graph of the last
+    minute, 10 minutes or hour, then the battery and the sensors."""
+
+    def __init__(self):
+        super().__init__(vexpand=True)
+        clamp = Adw.Clamp(maximum_size=900)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                       margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        clamp.set_child(root)
+        self.set_child(clamp)
+        self.history = None
+        self.os_name = read_os_name()
+        self.cpu_model = read_cpu_model()
+        kinds = _safe("kinds of core", read_core_kinds, None)
+        self.core_kinds = kinds if kinds and None not in kinds else None  # "P" or "E" for each, if hybrid
+        self.smt = _safe("threads per core", read_smt, False)
+        self.saw_steal = False
+
+        # --- hero: the computer's name, its system and uptime; and how far back the graphs go
+        hero = Gtk.Box(spacing=12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        host = Gtk.Label(label=socket.gethostname(), xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        host.add_css_class("title-2")
+        self.info = Gtk.Label(xalign=0, wrap=True)
+        self.info.add_css_class("dim-label")
+        text.append(host)
+        text.append(self.info)
+        hero.append(text)
+        saved = load_settings().get("range")
+        self.range = saved if saved in GRAPH_RANGES else 60
+        ranges = Gtk.Box(valign=Gtk.Align.CENTER, tooltip_text="How far back the graphs go")
+        ranges.add_css_class("linked")
+        first = None
+        for seconds, label in GRAPH_RANGES.items():
+            button = Gtk.ToggleButton(label=label, active=seconds == self.range)
+            button.set_group(first)
+            first = first or button
+            button.connect("toggled", self._on_range, seconds)
+            ranges.append(button)
+        hero.append(ranges)
+        root.append(hero)
+
+        # --- processor: its use over time, where the time goes, then each core's use now
+        self.cpu = ResourceCard("Processor", "computer-symbolic")
+        self.cpu_facts = Facts()
+        self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                                      max_children_per_line=8, min_children_per_line=4,
+                                      column_spacing=10, row_spacing=6, homogeneous=True)
+        self.cores_note = Gtk.Label(label="P: performance cores, for heavy work.  E: efficiency cores, "
+                                          "for light work on little power.",
+                                    xalign=0, wrap=True, visible=bool(self.core_kinds))
+        self.cores_note.add_css_class("caption")
+        self.cores_note.add_css_class("dim-label")
+        for w in (self.cpu_facts, self.cores_flow, self.cores_note):
+            self.cpu.details.append(w)
+        self.core_bars = []
+        root.append(self.cpu)
+
+        # --- memory: what it holds and how short it is, with swap under it
+        self.mem = ResourceCard("Memory", "media-flash-symbolic")
+        self.mem_bar = StackBar()
+        self.mem_facts = Facts()
+        self.swap = InfoRow(bar=True)
+        self.swap.set_tooltip_text("Swap is disk space for memory that apps haven't used lately. "
+                                   "Writing out to it all the time means memory is short.")
+        for w in (self.mem_bar, self.mem_facts, self.swap):
+            self.mem.details.append(w)
+        root.append(self.mem)
+
+        # --- graphics: where a GPU tells how busy it is
+        self.gpu = ResourceCard("Graphics", "video-display-symbolic")
+        self.gpu_facts = Facts()
+        self.gpu_rows = RowList()
+        for w in (self.gpu_facts, self.gpu_rows):
+            self.gpu.details.append(w)
+        self.gpu.set_visible(False)
+        root.append(self.gpu)
+
+        # --- network: received and sent, then each connection
+        self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2)
+        self.net.sub.set_label("Received ↓ and sent ↑")
+        self.net_facts = Facts()
+        self.net_rows = RowList()
+        for w in (self.net_facts, self.net_rows):
+            self.net.details.append(w)
+        root.append(self.net)
+
+        # --- disks: how fast they read and write, each disk, then each volume's space
+        self.disk = ResourceCard("Disks", "drive-harddisk-symbolic", values=2)
+        self.disk_rows = RowList()
+        space = Gtk.Label(label="Space", xalign=0, margin_top=6)
+        space.add_css_class("heading")
+        self.volumes = RowList(bar=True)
+        for w in (self.disk_rows, space, self.volumes):
+            self.disk.details.append(w)
+        root.append(self.disk)
+
+        # --- battery: its charge over time, and how it is doing
+        self.battery = ResourceCard("Battery", "battery-symbolic")
+        self.battery_facts = Facts()
+        self.battery.details.append(self.battery_facts)
+        self.battery.set_visible(False)
+        root.append(self.battery)
+
+        # --- sensors: temperatures, fans and power draw
+        self.sensors = ResourceCard("Sensors", "pulse-temperature-symbolic", graph=False)
+        self.sensor_rows = RowList()
+        self.sensors.details.append(self.sensor_rows)
+        self.sensors.set_visible(False)
+        root.append(self.sensors)
+
+    def _core_names(self, n, kinds):
+        """Each core's bar's label and tooltip: P1, P2… and E1, E2… on processors with two kinds of core."""
+        if not kinds:
+            word = "Thread" if self.smt else "Core"
+            return [(f"{word} {i + 1}", None) for i in range(n)]
+        seen, names = {"P": 0, "E": 0}, []
+        for kind in kinds:
+            seen[kind] += 1
+            names.append((f"{kind}{seen[kind]}",
+                          f"{'Performance' if kind == 'P' else 'Efficiency'} {'thread' if self.smt else 'core'} "
+                          f"{seen[kind]}"))
+        return names
+
+    def _cpu_facts(self, s, ncores):
+        """The Processor card's small readings: where the time goes, the load, and how much is running."""
+        facts = [("User", f"{s['cpu_user']:.0f}%", "Time spent running apps"),
+                 ("System", f"{s['cpu_system']:.0f}%", "Time spent in the system's kernel, working for apps "
+                                                        "and devices")]
+        if not IS_MAC:  # macOS doesn't count these
+            facts.append(("I/O wait", f"{s['cpu_iowait']:.0f}%",
+                          "Time idle while waiting for a disk: high when the disks hold everything up"))
+            self.saw_steal = self.saw_steal or s["cpu_steal"] >= 0.5
+            if self.saw_steal:
+                facts.append(("Steal", f"{s['cpu_steal']:.0f}%",
+                              "Time the host of this virtual machine gave to its other work"))
+        if s["clock"]:
+            average, fastest = s["clock"]
+            facts.append(("Clock", format_ghz(average),
+                          f"The cores' average speed now; the fastest is at {format_ghz(fastest)}"))
+        if s["load"]:
+            one, five, fifteen = s["load"]
+            facts.append(("Load", f"{one:.2f}",
+                          f"Tasks running or waiting for a core, on average: {one:.2f} over the last minute, "
+                          f"{five:.2f} over 5 minutes and {fifteen:.2f} over 15. More than {ncores} means some "
+                          "had to wait."))
+        if s["temp"] is not None:
+            facts.append(("Temperature", f"{s['temp']:.0f} °C", "The processor's hottest sensor"))
+        procs, threads = s["tasks"] or (None, None)
+        if procs:
+            facts.append(("Processes", f"{procs:,}"))
+        if threads:
+            facts.append(("Threads", f"{threads:,}"))
+        return facts
+
+    def _show_battery(self, bat):
+        self.battery.set_visible(bool(bat))
+        if not bat:
+            return
+        self.battery.values[0].set_label(f"{bat['percent']}%")
+        left = bat.get("time_left")
+        self.battery.sub.set_label({
+            "Charging": "Charging" + (f", full in {format_duration(left)}" if left else ""),
+            "Discharging": "On battery" + (f", {format_duration(left)} left" if left else ""),
+            "Full": "Fully charged", "Not charging": "Plugged in, not charging"}.get(bat["status"], bat["status"]))
+        facts = []
+        if bat.get("health"):
+            facts.append(("Health", f"{bat['health']:.0f}%", "How much charge it holds now, against when it was new"))
+        if bat.get("cycles"):
+            facts.append(("Cycles", f"{bat['cycles']:,}", "How many times it has been used up and charged again, "
+                                                            "in all"))
+        if bat.get("watts"):
+            facts.append(("Power", f"{bat['watts']:.1f} W",
+                          "Going in" if bat["status"] == "Charging" else "Going out, to run the computer"))
+        if bat.get("temp"):
+            facts.append(("Temperature", f"{bat['temp']:.0f} °C"))
+        self.battery_facts.set(facts)
+
+    def _show_sensors(self, sensors):
+        rows = [(f"temp {i}", title, note, f"{temp:.0f} °C")
+                for i, (title, temp, note) in enumerate(sensors.get("temps", []))]
+        for i, (title, rpm, slowest, fastest) in enumerate(sensors.get("fans", [])):
+            span = (f"from {slowest:,.0f} to {fastest:,.0f} RPM" if slowest is not None and fastest
+                    else f"up to {fastest:,.0f} RPM" if fastest else "")
+            rows.append((f"fan {i}", title, span, "Stopped" if rpm == 0 else f"{rpm:,.0f} RPM"))
+        rows += [(f"power {i}", title, note, f"{watts:.1f} W")
+                 for i, (title, watts, note) in enumerate(sensors.get("power", []))]
+        thermal = sensors.get("thermal")
+        self.sensors.set_visible(bool(rows or thermal))
+        self.sensor_rows.sync(rows)
+        cpu = sensors.get("cpu")
+        self.sensors.values[0].set_label(f"{cpu:.0f} °C" if cpu is not None else "")
+        if thermal:
+            self.sensors.sub.set_label(f"macOS's thermal state: {thermal}" + (
+                ", so it slows the processor down to cool it" if thermal in ("Serious", "Critical") else ""))
+        else:
+            self.sensors.sub.set_label("Temperatures, fans and power")
+
+    @staticmethod
+    def _gpu_facts(gpu):
+        facts = []
+        if gpu.get("memory") is not None and gpu.get("memory_total"):
+            facts.append(("Memory", f"{human_bytes(gpu['memory'])} of {human_bytes(gpu['memory_total'])}",
+                          "The graphics card's own memory in use"))
+        elif gpu.get("memory") is not None:
+            facts.append(("Memory", human_bytes(gpu["memory"]),
+                          "Memory the GPU is using now. It shares memory with the processor, so this is part "
+                          "of the Memory card's"))
+        if gpu.get("temp"):
+            facts.append(("Temperature", f"{gpu['temp']:.0f} °C"))
+        if gpu.get("power"):
+            facts.append(("Power", f"{gpu['power']:.0f} W"))
+        return facts
+
+    @staticmethod
+    def _net_facts(s):
+        note = "Since Pulse started, over the network hardware (Wi-Fi and Ethernet)"
+        facts = [("Received", human_bytes(s["net_session"][0]), note), ("Sent", human_bytes(s["net_session"][1]), note)]
+        ping, router = s["ping"], s["router"]
+        if router and ping is not False:
+            text = ("…" if ping == "asking" else "No answer" if ping is None
+                    else f"{ping:.0f} ms" if ping >= 10 else f"{ping:.1f} ms")
+            facts.append(("Router", text, f"How long your router ({router[0]}) takes to answer a ping. Pulse asks "
+                                          "only the router, nothing on the internet, every 5 seconds while this "
+                                          "page shows."))
+        return facts
+
+    @staticmethod
+    def _net_rows(s):
+        """A row for each connection that has an address: what it is, the address, the Wi-Fi signal or
+        Ethernet speed, and its traffic now."""
+        wifi, rows = s["wifi"], []
+        order = {"wifi": 0, "ethernet": 1, "vpn": 2}
+        for name, n in sorted(s["nets"].items(), key=lambda kv: (order.get(kv[1]["kind"], 3), kv[0])):
+            addresses = s["addresses"].get(name)
+            if not addresses or n["kind"] == "loopback" or (n["kind"] == "virtual" and name not in s["counted"]):
+                continue
+            title = s["port_names"].get(name) or {"wifi": "Wi-Fi", "ethernet": "Ethernet"}.get(n["kind"]) or (
+                next((t for prefix, t in VPN_NAMES if name.startswith(prefix)), "VPN") if n["kind"] == "vpn" else name)
+            note = ([name] if title != name else []) + [addresses[0]]
+            if wifi and wifi["iface"] == name:
+                note.append(f"signal {wifi['signal']:.0f} dBm, {wifi_quality(wifi['signal'])}")
+                if wifi["rate"]:
+                    note.append(format_mbps(wifi["rate"]))
+            elif name in s["link_speeds"]:
+                note.append(format_mbps(s["link_speeds"][name]))
+            rows.append((name, title, " · ".join(note),
+                         f"↓ {human_bytes(n['in'], True)}  ↑ {human_bytes(n['out'], True)}"))
+        return rows
+
+    def _on_range(self, button, seconds):
+        if button.get_active() and seconds != self.range:
+            self.range = seconds
+            save_setting("range", seconds)
+            self._show_graphs()
+
+    def _show_graphs(self):
+        if not self.history:
+            return
+        n = self.range
+        points = 60 if n <= 60 else 120
+
+        def recent(key, peak):
+            return squeeze(list(itertools.islice(self.history[key], HISTORY - n, HISTORY)), points, peak)
+
+        self.cpu.show_graph([recent("cpu", False)])
+        self.mem.show_graph([recent("mem", False)])
+        if self.gpu.get_visible():
+            self.gpu.show_graph([recent("gpu", False)])
+        if self.battery.get_visible():
+            self.battery.show_graph([recent("battery", False)])
+        for card, keys in ((self.net, ("net_in", "net_out")), (self.disk, ("disk_read", "disk_write"))):
+            series = [recent(key, True) for key in keys]
+            top = graph_top(max((v for values in series for v in values if v is not None), default=0))
+            card.show_graph(series, top, human_bytes(top, True).replace(".0 ", " "))  # "500 MB/s"
+
+    def show(self, s, history):
+        self.history = history
+        self.info.set_label(f"{self.os_name}  ·  up {s['uptime']}")
+
+        # Processor
+        cores = s["cores"]
+        kinds = self.core_kinds if self.core_kinds and len(self.core_kinds) == len(cores) else None
+        self.cpu.values[0].set_label(f"{s['cpu']:.0f}%")
+        if kinds and not self.smt:
+            count = f"{kinds.count('P')} performance and {kinds.count('E')} efficiency cores"
+        else:
+            count = f"{len(cores)} {'threads' if self.smt else 'cores'}"
+        self.cpu.sub.set_label(f"{count} · {self.cpu_model}")
+        self.cpu_facts.set(self._cpu_facts(s, len(cores)))
+        if len(self.core_bars) != len(cores):
+            while self.cores_flow.get_first_child():
+                self.cores_flow.remove(self.cores_flow.get_first_child())
+            self.core_bars = []
+            rows = -(-len(cores) // 10)  # up to 10 to a line, the lines as even as they can be
+            self.cores_flow.set_max_children_per_line(max(-(-len(cores) // rows), 4))
+            for name, tip in self._core_names(len(cores), kinds):
+                b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, tooltip_text=tip)
+                label = Gtk.Label(label=name, xalign=0)
+                label.add_css_class("core-label")
+                label.add_css_class("dim-label")
+                bar = Gtk.LevelBar(min_value=0, max_value=1)
+                bar.add_offset_value("low", 0.6)
+                bar.add_offset_value("high", 0.85)
+                bar.add_offset_value("full", 1.0)
+                b.append(label)
+                b.append(bar)
+                self.cores_flow.append(b)
+                b.get_parent().set_focusable(False)
+                self.core_bars.append(bar)
+        self.cores_note.set_visible(bool(kinds))
+        for bar, u in zip(self.core_bars, cores):
+            bar.set_value(u / 100)
+
+        # Memory: what it holds, then swap
+        self.mem.values[0].set_label(f"{s['mem']:.0f}%")
+        self.mem.sub.set_label(f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} in use")
+        parts = s["mem_parts"]
+        self.mem_bar.show([(size / s["mem_total"], PART_COLOURS.get(name, "#8a8fa8")) for name, size, _ in parts])
+        facts = [(name, human_bytes(size), note, PART_COLOURS.get(name, "#8a8fa8")) for name, size, note in parts]
+        facts.append(("Free", human_bytes(s["mem_free"]), "Memory nothing is using"))
+        if s["pressure"]:
+            facts.append(("Pressure", *s["pressure"]))
+        self.mem_facts.set(facts)
+        traffic = (f"{human_bytes(s['swap_in'], True)} read back, {human_bytes(s['swap_out'], True)} "
+                   "written out")
+        if s["swap_total"]:
+            self.swap.set("Swap", f"{human_bytes(s['swap_used'])} of {human_bytes(s['swap_total'])} in use · "
+                                  f"{traffic}",
+                          f"{100 * s['swap_used'] / s['swap_total']:.0f}%", s["swap_used"] / s["swap_total"])
+        elif IS_MAC:  # macOS makes swap files only when it needs them
+            self.swap.set("Swap", "None in use: macOS adds swap when memory runs short", "", 0)
+        else:
+            self.swap.set("Swap", "Off: no swap configured", "", 0)
+
+        # Graphics: one GPU's details under the graph, or a row for each of several
+        gpus = s["gpus"]
+        self.gpu.set_visible(bool(gpus))
+        if gpus:
+            self.gpu.values[0].set_label(f"{s['gpu']:.0f}%")
+            if len(gpus) == 1:
+                gpu = gpus[0]
+                self.gpu.sub.set_label(" · ".join(filter(None, (
+                    gpu["name"], gpu.get("cores") and f"{gpu['cores']} cores",
+                    gpu.get("own_apps") and "counting your own apps"))))
+                self.gpu_facts.set(self._gpu_facts(gpu))
+                self.gpu_rows.sync([])
+            else:
+                self.gpu.sub.set_label(f"{len(gpus)} GPUs; the graph follows the busiest")
+                self.gpu_facts.set([])
+                self.gpu_rows.sync([(str(i), g["name"], " · ".join(f"{f[0]} {f[1]}" for f in self._gpu_facts(g)),
+                                     f"{g['busy']:.0f}%") for i, g in enumerate(gpus)])
+
+        # Network, then what came and went since Pulse started, how fast the router answers, each connection
+        self.net.values[0].set_label(f"↓ {human_bytes(s['net_in'], True)}")
+        self.net.values[1].set_label(f"↑ {human_bytes(s['net_out'], True)}")
+        self.net_facts.set(self._net_facts(s))
+        self.net_rows.sync(self._net_rows(s))
+
+        # Disks: what each reads and writes (with how busy it is, where Linux says), then each volume's space
+        self.disk.values[0].set_label(f"R {human_bytes(s['disk_read'], True)}")
+        self.disk.values[1].set_label(f"W {human_bytes(s['disk_write'], True)}")
+        disks = sorted(s["disks"].items())
+        self.disk.title.set_label("Disk" if len(disks) == 1 else "Disks")
+        # one disk's row would only repeat the card's numbers, unless it can say how busy the disk is
+        rows = len(disks) > 1 or any(d["busy"] is not None for _, d in disks)
+        self.disk.sub.set_label(f"{disk_label(disks[0][0])[0]} · read (R) and written (W)"
+                                if len(disks) == 1 and not rows else "Read (R) and written (W)")
+        items = []
+        for name, d in disks if rows else []:
+            model, note = disk_label(name)
+            if d["busy"] is not None:
+                note += f" · busy {d['busy']:.0f}%"
+            speeds = f"R {human_bytes(d['read'], True)}  ·  W {human_bytes(d['write'], True)}"
+            items.append((name, model, note, speeds))
+        self.disk_rows.sync(items)
+        items = []
+        for mount, name, kind, total, used, free in s["volumes"]:
+            share = used / (used + free) if used + free else 0
+            # on Linux, where a drive named by its label is mounted; a Mac's are where Finder shows them
+            where = " · ".join(filter(None, (mount if name != mount and not IS_MAC else "", kind)))
+            items.append((mount, name, f"{where + ' · ' if where else ''}{human_bytes(free, base=DISK_UNIT)} free "
+                                       f"of {human_bytes(total, base=DISK_UNIT)}", f"{share * 100:.0f}%", share))
+        self.volumes.sync(items)
+
+        # Battery and sensors
+        self._show_battery(s["battery_info"])
+        self._show_sensors(s["sensors"])
+
+        self._show_graphs()
+
+
+class AppItem(GObject.Object):
+    """A row of the Apps page: an app (its processes together) or one process. Its texts are properties,
+    which the cells on screen follow; its numbers, for sorting, are in values."""
+    __gtype_name__ = "PulseAppItem"
+    name = GObject.Property(type=str, default="")
+    cpu = GObject.Property(type=str, default="")
+    memory = GObject.Property(type=str, default="")
+    threads = GObject.Property(type=str, default="")
+    disk = GObject.Property(type=str, default="")
+    network = GObject.Property(type=str, default="")
+    pids = GObject.Property(type=str, default="")
+
+    def __init__(self, name):
+        super().__init__(name=name)
+        self.values = {"name": name.lower()}
+        self.pid_list = []
+
+    def update(self, values, texts):
+        self.values.update(values)
+        for prop, text in texts.items():
+            if self.get_property(prop) != text:
+                self.set_property(prop, text)
+
+
+# the Apps page's columns: (property, title, numeric)
+APP_COLUMNS = (("name", "Name", False), ("cpu", "CPU %", True), ("memory", "Memory", True),
+               ("threads", "Threads", True), ("disk", "Disk", True), ("network", "Network", True),
+               ("pids", "Processes", True))
+
+
+class AppsPage(Gtk.Box):
+    """Every app, or every process, with its processor and memory use, threads and disk traffic (and its
+    network traffic on a Mac): sorted by any column, searched by name, and quit from here."""
+
+    def __init__(self, toasts):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=14, margin_bottom=14,
+                         margin_start=14, margin_end=14)
+        self.toasts = toasts
+        self.items = {}  # key (a name, or a pid) -> AppItem
+        self.group = load_settings().get("apps_group", True)  # an app's processes together, or each apart
+        self.bindings = {}
+        self.ncores = os.cpu_count() or 1
+
+        bar = Gtk.Box(spacing=8)
+        self.search = Gtk.SearchEntry(placeholder_text="Search by name", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.filter.changed(Gtk.FilterChange.DIFFERENT))
+        bar.append(self.search)
+        kinds = Gtk.Box(tooltip_text="One row for each app, or for each of its processes")
+        kinds.add_css_class("linked")
+        apps = Gtk.ToggleButton(label="Apps", active=self.group)
+        procs = Gtk.ToggleButton(label="Processes", active=not self.group, group=apps)
+        apps.connect("toggled", self._on_group)
+        kinds.append(apps)
+        kinds.append(procs)
+        bar.append(kinds)
+        self.quit_btn = Gtk.Button(label="Quit…", sensitive=False)
+        self.quit_btn.add_css_class("destructive-action")
+        self.quit_btn.connect("clicked", self._on_quit)
+        bar.append(self.quit_btn)
+        self.append(bar)
+        # the same scale as the Processor card; the tools people compare with count 100% for each core
+        note = Gtk.Label(xalign=0, wrap=True, label=(
+            f"CPU % is the share of the whole processor. {'Activity Monitor' if IS_MAC else 'top'} counts 100% "
+            f"for each core, so it shows up to {self.ncores} times as much. "
+            + ("Other users' processes, such as the system's own, aren't listed: macOS lets only root read them."
+               if IS_MAC else "Disk traffic shows for your own processes only.")))
+        note.add_css_class("caption")
+        note.add_css_class("dim-label")
+        self.append(note)
+
+        self.store = Gio.ListStore(item_type=AppItem)
+        self.filter = Gtk.CustomFilter.new(self._match, None)
+        self.sort_model = Gtk.SortListModel(model=Gtk.FilterListModel(model=self.store, filter=self.filter))
+        self.selection = Gtk.SingleSelection(model=self.sort_model, autoselect=False, can_unselect=True)
+        self.selection.connect("notify::selected-item", lambda *_: self._update_quit())
+        self.view = Gtk.ColumnView(model=self.selection, show_row_separators=False)
+        self.view.add_css_class("apps-table")
+        self.columns = {}
+        for prop, title, numeric in APP_COLUMNS:
+            factory = Gtk.SignalListItemFactory()
+            factory.connect("setup", self._setup_cell, numeric)
+            factory.connect("bind", self._bind_cell, prop)
+            factory.connect("unbind", self._unbind_cell)
+            column = Gtk.ColumnViewColumn(title=title, factory=factory, expand=prop == "name", resizable=True)
+            column.set_sorter(Gtk.CustomSorter.new(self._compare, (prop, numeric)))
+            self.view.append_column(column)
+            self.columns[prop] = column
+        self.columns["network"].set_visible(IS_MAC)  # Linux keeps no count of an app's traffic for others to read
+        self.columns["pids"].set_title("Processes" if self.group else "PID")
+        self.sort_model.set_sorter(self.view.get_sorter())
+        self.view.sort_by_column(self.columns["cpu"], Gtk.SortType.ASCENDING)  # numbers: the biggest first
+        scroller = Gtk.ScrolledWindow(child=self.view, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        scroller.add_css_class("glass")
+        scroller.add_css_class("apps-frame")
+        self.append(scroller)
+
+    # ------------------------------------------------------------ the table
+    def _setup_cell(self, _factory, cell, numeric):
+        label = Gtk.Label(xalign=1 if numeric else 0, ellipsize=Pango.EllipsizeMode.END)
+        if numeric:
+            label.add_css_class("numeric")
+        cell.set_child(label)
+
+    def _bind_cell(self, _factory, cell, prop):
+        self.bindings[cell] = cell.get_item().bind_property(prop, cell.get_child(), "label",
+                                                             GObject.BindingFlags.SYNC_CREATE)
+
+    def _unbind_cell(self, _factory, cell):
+        binding = self.bindings.pop(cell, None)
+        if binding:
+            binding.unbind()
+
+    @staticmethod
+    def _compare(a, b, how):
+        prop, numeric = how
+        x, y = a.values.get(prop, -1), b.values.get(prop, -1)
+        order = (x > y) - (x < y)
+        # a click on a number's column puts the biggest at the top first, as Activity Monitor does
+        return -order if numeric else order
+
+    def _match(self, item, _data):
+        query = self.search.get_text().strip().lower()
+        return not query or query in item.values["name"]
+
+    def _on_group(self, button):
+        self.group = button.get_active()
+        save_setting("apps_group", self.group)
+        self.columns["pids"].set_title("Processes" if self.group else "PID")
+        self.store.remove_all()
+        self.items = {}
+        if self.last:
+            self.show(self.last)
+
+    # ------------------------------------------------------------ updates
+    last = None
+
+    def show(self, s):
+        """Fill the table from a Sampler reading: each row's numbers change in place, so what is selected
+        stays selected."""
+        self.last = s
+        rows = {}
+        for pid, name, cpu, memory, threads, disk in s["procs"]:
+            row = rows.setdefault(name if self.group else pid, {
+                "name": name, "pids": [], "cpu": 0.0, "memory": 0, "threads": 0, "disk": None, "network": None})
+            row["pids"].append(pid)
+            row["cpu"] += cpu
+            row["memory"] += memory
+            row["threads"] += threads
+            if disk is not None:
+                row["disk"] = (row["disk"] or 0) + disk
+            if pid in s["app_net"]:
+                row["network"] = (row["network"] or 0) + sum(s["app_net"][pid])
+        gone = [key for key in self.items if key not in rows]
+        if len(gone) > 50:  # cheaper to start over than to find each
+            self.store.remove_all()
+            self.items = {}
+        else:
+            for key in gone:
+                found, position = self.store.find(self.items.pop(key))
+                if found:
+                    self.store.remove(position)
+        new = []
+        for key, row in rows.items():
+            item = self.items.get(key)
+            if item is None:
+                item = self.items[key] = AppItem(row["name"])
+                new.append(item)
+            item.pid_list = row["pids"]
+            item.update({"cpu": row["cpu"], "memory": row["memory"], "threads": row["threads"],
+                         "disk": -1 if row["disk"] is None else row["disk"],
+                         "network": -1 if row["network"] is None else row["network"],
+                         "pids": len(row["pids"]) if self.group else row["pids"][0]}, {
+                "cpu": f"{row['cpu']:.1f}", "memory": human_bytes(row["memory"]), "threads": f"{row['threads']:,}",
+                "disk": "—" if row["disk"] is None else human_bytes(row["disk"], True),
+                "network": "—" if row["network"] is None else human_bytes(row["network"], True),
+                "pids": f"{len(row['pids'])}" if self.group else f"{row['pids'][0]}"})
+        if new:
+            self.store.splice(self.store.get_n_items(), 0, new)
+        column = self.view.get_sorter().get_primary_sort_column()
+        if column and column.get_sorter():
+            column.get_sorter().changed(Gtk.SorterChange.DIFFERENT)  # the numbers moved: sort again
+        self._update_quit()
+
+    # ------------------------------------------------------------ quitting
+    def _targets(self):
+        """The selected row's name and processes, never Pulse's own."""
+        item = self.selection.get_selected_item()
+        if item is None:
+            return None, []
+        return item.name, [pid for pid in item.pid_list if pid != os.getpid()]
+
+    def _update_quit(self):
+        self.quit_btn.set_sensitive(bool(self._targets()[1]))
+
+    def _on_quit(self, _button):
+        name, pids = self._targets()
+        if not pids:
+            return
+        dialog = Adw.AlertDialog(
+            heading=f"Quit {name}?",
+            body=(f"This quits its {len(pids)} processes. " if len(pids) > 1 else "")
+            + "Quit asks it to stop; Force Quit stops it at once, even if it doesn't answer. Either way, "
+              "anything it hasn't saved may be lost.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("force", "Force Quit")
+        dialog.add_response("quit", "Quit")
+        dialog.set_response_appearance("force", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("quit", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("quit")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_quit_response, name, pids)
+        dialog.present(self)
+
+    def _on_quit_response(self, _dialog, response, name, pids):
+        if response not in ("quit", "force"):
+            return
+        refused = 0
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL if response == "force" else signal.SIGTERM)
+            except ProcessLookupError:  # gone already
+                pass
+            except PermissionError:
+                refused += 1
+        if refused:
+            self.toasts.add_toast(Adw.Toast(title=f"Couldn't quit {GLib.markup_escape_text(name)}: only its owner "
+                                                  "or an admin can"))
+
+
 class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Pulse")
@@ -2025,6 +4336,10 @@ class PulseWindow(Adw.ApplicationWindow):
                                           tooltip_text="Pause updates")
         self.pause_btn.connect("toggled", self._on_pause)
         header.pack_start(self.pause_btn)
+        # recording goes on whatever the page and even while paused, so the button stays on every page
+        self.record_btn = Gtk.ToggleButton(icon_name="media-record-symbolic", action_name="win.record")
+        self.record_btn.add_css_class("record-btn")
+        header.pack_start(self.record_btn)
         about_btn = Gtk.Button(icon_name="help-about-symbolic", tooltip_text="About")
         about_btn.connect("clicked", self._show_about)
         header.pack_end(about_btn)
@@ -2033,21 +4348,18 @@ class PulseWindow(Adw.ApplicationWindow):
                                    tooltip_text="Reset zoom (⌘0)" if IS_MAC else "Reset zoom (Ctrl+0)")
         self.zoom_btn.add_css_class("numeric")
         header.pack_end(self.zoom_btn)
-        # two pages: Live, the monitor, and Specs, what the computer is made of
+        # three pages: Live, the monitor; Apps, what runs; and Specs, what the computer is made of
         self.stack = Adw.ViewStack()
         header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
         toolbar.add_top_bar(header)
 
-        scroller = Gtk.ScrolledWindow(vexpand=True)
-        clamp = Adw.Clamp(maximum_size=900)
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
-                       margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
-        clamp.set_child(root)
-        scroller.set_child(clamp)
-        self.stack.add_titled_with_icon(scroller, "live", "Live", "power-profile-performance-symbolic")
+        self.live = LivePage()
+        self.stack.add_titled_with_icon(self.live, "live", "Live", "power-profile-performance-symbolic")
         # the zoom scales the pages but not the header bar, as a web browser does
         self.zoom_layout = ZoomLayout(self.zoom)
-        toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
+        self.toasts = toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
+        self.apps = AppsPage(toasts)
+        self.stack.add_titled_with_icon(self.apps, "apps", "Apps", "view-app-grid-symbolic")
         self.specs_page = SpecsPage(toasts)
         self.stack.add_titled_with_icon(self.specs_page, "specs", "Specs", "computer-symbolic")
         self.stack.connect("notify::visible-child-name", self._on_page)
@@ -2058,99 +4370,17 @@ class PulseWindow(Adw.ApplicationWindow):
             action.connect("activate", self._on_zoom, step)
             self.add_action(action)
         self._show_zoom()
+        self.recorder = Recorder()
+        record = Gio.SimpleAction.new_stateful("record", None, GLib.Variant.new_boolean(False))
+        record.connect("change-state", self._on_record)
+        self.add_action(record)
+        self._show_recording()
+        self.connect("close-request", self._on_close)
 
-        # --- hero line: hostname / os / uptime
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        host = Gtk.Label(label=socket.gethostname(), xalign=0)
-        host.add_css_class("title-2")
-        self.info = Gtk.Label(xalign=0)
-        self.info.add_css_class("dim-label")
-        hero.append(host)
-        hero.append(self.info)
-        root.append(hero)
-        self.os_name = read_os_name()
-
-        # --- stat cards grid
-        grid = Gtk.Grid(column_spacing=14, row_spacing=14, column_homogeneous=True)
-        (c1, self.cpu_val, self.cpu_bar, self.cpu_sub) = stat_card("Processor", "computer-symbolic")
-        (c2, self.mem_val, self.mem_bar, self.mem_sub) = stat_card("Memory", "media-flash-symbolic")
-        (c3, self.disk_val, self.disk_bar, self.disk_sub) = stat_card(DISK_TITLE, "drive-harddisk-symbolic")
-        (c4, self.swap_val, self.swap_bar, self.swap_sub) = stat_card("Swap", "view-refresh-symbolic")
-        grid.attach(c1, 0, 0, 1, 1)
-        grid.attach(c2, 1, 0, 1, 1)
-        grid.attach(c3, 0, 1, 1, 1)
-        grid.attach(c4, 1, 1, 1, 1)
-        root.append(grid)
-
-        # --- CPU history graph + per-core bars
-        graph_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        graph_box.add_css_class("card")
-        graph_box.add_css_class("glass")
-        graph_box.add_css_class("big-section")
-        gtitle = Gtk.Label(label="CPU usage — last 60 seconds", xalign=0)
-        gtitle.add_css_class("heading")
-        graph_box.append(gtitle)
-        self.graph = CpuGraph()
-        graph_box.append(self.graph)
-        self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
-                                      max_children_per_line=8, min_children_per_line=4,
-                                      column_spacing=10, row_spacing=6, homogeneous=True)
-        graph_box.append(self.cores_flow)
-        root.append(graph_box)
-
-        # --- small facts row: network / temperature / battery
-        facts = Adw.PreferencesGroup(title="Right now")
-        facts.add_css_class("glass-list")
-        self.net_row = Adw.ActionRow(title="Network", subtitle="—")
-        self.net_row.add_prefix(Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
-        self.temp_row = Adw.ActionRow(title="CPU temperature", subtitle="—")
-        self.temp_row.add_prefix(Gtk.Image.new_from_icon_name("weather-clear-symbolic"))
-        facts.add(self.net_row)
-        facts.add(self.temp_row)
-        self.batt_row = None
-        if read_battery():
-            self.batt_row = Adw.ActionRow(title="Battery", subtitle="—")
-            self.batt_row.add_prefix(Gtk.Image.new_from_icon_name("battery-symbolic"))
-            facts.add(self.batt_row)
-        root.append(facts)
-
-        # --- top processes
-        self.proc_group = Adw.PreferencesGroup(title="Busiest apps",
-                                               description="Sorted by processor use")
-        self.proc_group.add_css_class("glass-list")
-        self.proc_rows = []
-        for _ in range(8):
-            row = Adw.ActionRow(title="—")
-            val = Gtk.Label()
-            val.add_css_class("numeric")
-            row.add_suffix(val)
-            self.proc_group.add(row)
-            self.proc_rows.append((row, val))
-        root.append(self.proc_group)
-
-        # --- state
-        self.prev_cpu = read_cpu_times()
-        self.prev_net = read_net_bytes()
-        self.prev_procs = read_processes()
-        self.prev_time = time.monotonic()
-        self.core_bars = []
-        for i in range(len(self.prev_cpu) - 1):
-            b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            l = Gtk.Label(label=f"Core {i + 1}", xalign=0)
-            l.add_css_class("core-label")
-            l.add_css_class("dim-label")
-            bar = Gtk.LevelBar(min_value=0, max_value=1)
-            bar.add_offset_value("low", 0.6)
-            bar.add_offset_value("high", 0.85)
-            bar.add_offset_value("full", 1.0)
-            b.append(l)
-            b.append(bar)
-            self.cores_flow.append(b)
-            self.core_bars.append(bar)
-        self.cpu_model = read_cpu_model()
-        self.ncores = len(self.core_bars)
-
+        self.sampler = Sampler()
+        self.sampler.worker.show(self.stack.get_visible_child_name())
         self.paused = False
+        self.last_sample = None
         # No update right away: the readings above are only milliseconds old, which would make the
         # first CPU, network and process numbers wrong. The timer's first update comes a full interval later.
         GLib.timeout_add(REFRESH_MS, self._tick)
@@ -2165,7 +4395,13 @@ class PulseWindow(Adw.ApplicationWindow):
                 self.remove_css_class(cls)
 
     def _on_page(self, stack, _pspec):
-        specs = stack.get_visible_child_name() == "specs"
+        page = stack.get_visible_child_name()
+        if getattr(self, "sampler", None):
+            self.sampler.worker.show(page)
+            self.sampler.apps_shown = page == "apps"  # each process's disk traffic is read only for it
+            if page == "apps" and self.last_sample and not self.paused:
+                self.apps.show(self.last_sample)
+        specs = page == "specs"
         self.pause_btn.set_visible(not specs)  # pausing is for the live numbers
         if specs:
             self.specs_page.load()
@@ -2178,111 +4414,62 @@ class PulseWindow(Adw.ApplicationWindow):
 
     def _tick(self):
         try:
-            if self.paused:
-                now = time.monotonic()
-                self.prev_cpu = read_cpu_times()
-                self.prev_net = read_net_bytes()
-                self.prev_procs = read_processes()
-                self.prev_time = now
-            else:
-                self._update()
+            sample = self.last_sample = self.sampler.read()
+            if self.recorder.file:
+                try:
+                    self.recorder.write(sample)
+                except OSError as e:  # the disk filled up, or was taken away
+                    self._stop_recording(e.strerror or str(e))
+            if not self.paused:
+                self.live.show(sample, self.sampler.history)
+                if self.stack.get_visible_child_name() == "apps":
+                    self.apps.show(sample)
         except Exception as e:  # never let one bad read kill the timer
             print("Pulse update error:", e)
         return True
 
-    def _update(self):
-        now = time.monotonic()
-        dt = max(now - self.prev_time, 1e-3)
+    # ------------------------------------------------------------ recording
+    def _on_record(self, action, value):
+        if not value.get_boolean():
+            self._stop_recording()
+            return
+        where = " › ".join(record_folder().split(os.sep)[-2:])  # Documents › Pulse
+        try:
+            self.recorder.start()
+        except OSError as e:
+            toast = Adw.Toast(timeout=0,
+                              title=GLib.markup_escape_text(f"Couldn't record to {where}: {e.strerror or e}"))
+            if IS_MAC and isinstance(e, PermissionError):  # macOS asks before an app may use Documents
+                toast.set_button_label("Open Settings")  # Privacy & Security › Files and Folders
+                toast.connect("button-clicked", lambda *_: subprocess.Popen(
+                    ["/usr/bin/open", MAC_FILES_PRIVACY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.toasts.add_toast(toast)
+            return
+        action.set_state(value)
+        self._show_recording()
+        self.toasts.add_toast(Adw.Toast(timeout=3, title=GLib.markup_escape_text(f"Recording to {where}")))
 
-        # CPU
-        cur = read_cpu_times()
-        usages = []
-        for (pi, pt), (ci, ct) in zip(self.prev_cpu, cur):
-            total = ct - pt
-            usages.append(0.0 if total <= 0 else 100 * (1 - (ci - pi) / total))
-        self.prev_cpu = cur
-        overall = usages[0]
-        self.cpu_val.set_label(f"{overall:.0f}%")
-        self.cpu_bar.set_value(overall / 100)
-        self.cpu_sub.set_label(f"{self.ncores} threads · {self.cpu_model}")
-        self.cpu_sub.set_ellipsize(3)  # Pango.EllipsizeMode.END
-        self.graph.push(overall)
-        for bar, u in zip(self.core_bars, usages[1:]):
-            bar.set_value(u / 100)
+    def _stop_recording(self, error=None):
+        path, seconds = self.recorder.stop()
+        self.lookup_action("record").set_state(GLib.Variant.new_boolean(False))
+        self._show_recording()
+        n = round(seconds)
+        length = f"{n} second{'' if n == 1 else 's'}" if seconds < 90 else format_duration(seconds)
+        where = " › ".join(os.path.dirname(path).split(os.sep)[-2:])
+        toast = Adw.Toast(timeout=0 if error else 6, button_label="Show", title=GLib.markup_escape_text(
+            f"Recording stopped: {error}" if error else f"Recorded {length} to {where}"))
+        toast.connect("button-clicked", lambda *_: reveal(path))
+        self.toasts.add_toast(toast)
 
-        # Memory
-        mi = read_meminfo()
-        total = mi.get("MemTotal", 1)
-        used = total - mi.get("MemAvailable", 0)
-        self.mem_val.set_label(f"{used / total * 100:.0f}%")
-        self.mem_bar.set_value(used / total)
-        self.mem_sub.set_label(f"{human_bytes(used)} of {human_bytes(total)} in use")
+    def _on_close(self, _window):
+        if self.recorder.file:
+            self.recorder.stop()  # everything is written already; this only closes the file
+        return False
 
-        stot = mi.get("SwapTotal", 0)
-        sused = stot - mi.get("SwapFree", 0)
-        if stot:
-            self.swap_val.set_label(f"{sused / stot * 100:.0f}%")
-            self.swap_bar.set_value(sused / stot)
-            self.swap_sub.set_label(f"{human_bytes(sused)} of {human_bytes(stot)}")
-        else:
-            self.swap_val.set_label("Off")
-            self.swap_bar.set_value(0)
-            self.swap_sub.set_label("No swap configured")
-
-        # Disk
-        du = shutil.disk_usage(DISK_PATH)
-        self.disk_val.set_label(f"{du.used / du.total * 100:.0f}%")
-        self.disk_bar.set_value(du.used / du.total)
-        self.disk_sub.set_label(
-            f"{human_bytes(du.free, base=DISK_UNIT)} free of {human_bytes(du.total, base=DISK_UNIT)}")
-
-        # Network
-        rx, tx = read_net_bytes()
-        prx, ptx = self.prev_net
-        self.prev_net = (rx, tx)
-        self.net_row.set_subtitle(
-            f"↓ {human_bytes(max(rx - prx, 0) / dt, True)}    ↑ {human_bytes(max(tx - ptx, 0) / dt, True)}")
-
-        # Temperature
-        t = read_cpu_temp()
-        if t is None:
-            self.temp_row.set_subtitle("Not available on this machine")
-        else:
-            mood = "cool" if t < 60 else "warm" if t < 80 else "hot!"
-            self.temp_row.set_subtitle(f"{t:.0f} °C — {mood}")
-
-        # Battery
-        if self.batt_row:
-            b = read_battery()
-            if b:
-                self.batt_row.set_subtitle(f"{b[0]}% · {b[1]}")
-
-        # Hero
-        self.info.set_label(f"{self.os_name}  ·  up {read_uptime()}")
-
-        # Processes (CPU% since last tick, grouped by app name)
-        procs = read_processes()
-        by_name = {}
-        for pid, (name, ticks, rss) in procs.items():
-            prev = self.prev_procs.get(pid)
-            delta = ticks - prev[1] if prev and prev[0] == name else 0
-            cpu = 100 * (delta / CLK) / dt / max(self.ncores, 1)
-            c, m = by_name.get(name, (0.0, 0))
-            by_name[name] = (c + cpu, m + rss)
-        self.prev_procs = procs
-        top = sorted(by_name.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)
-        for (row, lbl), item in zip(self.proc_rows, top + [None] * len(self.proc_rows)):
-            if item is None:
-                row.set_title("—")
-                row.set_subtitle("")
-                lbl.set_label("")
-                continue
-            name, (cpu, rss) = item
-            row.set_title(GLib.markup_escape_text(name))
-            row.set_subtitle(f"{human_bytes(rss)} memory")
-            lbl.set_label(f"{cpu:.1f}%")
-
-        self.prev_time = now
+    def _show_recording(self):
+        key = "⌘R" if IS_MAC else "Ctrl+R"
+        self.record_btn.set_tooltip_text(f"Stop recording ({key})" if self.recorder.file
+                                         else f"Record each second's readings to a file ({key})")
 
     def _default_size(self):
         """820 x 720, or bigger when zoomed in, so the pages keep their layout, up to most of the screen."""
@@ -2363,7 +4550,8 @@ class PulseApp(Adw.Application):
         mods = ("<Meta>", "<Control>") if IS_MAC else ("<Control>",)
         for action, keys in (("win.zoom-in", ("plus", "equal", "KP_Add")),
                              ("win.zoom-out", ("minus", "KP_Subtract")),
-                             ("win.zoom-reset", ("0", "KP_0"))):
+                             ("win.zoom-reset", ("0", "KP_0")),
+                             ("win.record", ("r",))):
             self.set_accels_for_action(action, [mod + key for mod in mods for key in keys])
         if IS_MAC:
             set_dock_icon(os.path.join(ICON_DIR, "Pulse.icns"))
