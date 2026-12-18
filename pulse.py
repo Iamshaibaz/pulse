@@ -9,6 +9,7 @@ Its Specs page lists what the computer is made of; `pulse.py --specs` prints the
 import os
 import re
 import sys
+import csv
 import glob
 import gzip
 import json
@@ -3106,6 +3107,9 @@ window.pulse.dark {
 .pulse columnview.apps-table > header { border-bottom: 1px solid rgba(52, 40, 130, 0.10); }
 .pulse.dark columnview.apps-table > header { border-bottom-color: rgba(255, 255, 255, 0.10); }
 .pulse columnview.apps-table > listview > row { padding-top: 2px; padding-bottom: 2px; }
+/* the record button: red while recording */
+.pulse button.record-btn:checked { color: #ff4f5e; }
+
 /* the number columns sort the biggest first, so their arrow points down for it */
 .pulse columnview.apps-table > header > button:not(:first-child) sort-indicator.ascending {
   -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); }
@@ -3592,6 +3596,102 @@ class Sampler:
         for key in self.GRAPHED:
             self.history[key].append(s[key])
         return s
+
+
+MAC_FILES_PRIVACY = "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+
+
+def record_folder():
+    """Where recordings go: a Pulse folder in Documents."""
+    documents = (GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)
+                 or os.path.join(GLib.get_home_dir(), "Documents"))
+    return os.path.join(documents, "Pulse")
+
+
+def _cell(value, digits=0):
+    return "" if value is None else f"{value:.{digits}f}"
+
+
+# what a recording keeps of each second's readings: (column heading, the cell); plain numbers, so a
+# spreadsheet can chart them
+RECORD_COLUMNS = (
+    ("Time", lambda s: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s["time"]))),
+    ("CPU %", lambda s: _cell(s["cpu"], 1)),
+    ("Memory %", lambda s: _cell(s["mem"], 1)),
+    ("Memory in use (bytes)", lambda s: _cell(s["mem_used"])),
+    ("Swap in use (bytes)", lambda s: _cell(s["swap_used"])),
+    ("GPU %", lambda s: _cell(s["gpu"], 1)),
+    ("Received (bytes/s)", lambda s: _cell(s["net_in"])),
+    ("Sent (bytes/s)", lambda s: _cell(s["net_out"])),
+    ("Disk read (bytes/s)", lambda s: _cell(s["disk_read"])),
+    ("Disk written (bytes/s)", lambda s: _cell(s["disk_write"])),
+    ("Load (1 min)", lambda s: _cell(s["load"] and s["load"][0], 2)),
+    ("Processor temperature (C)", lambda s: _cell(s["temp"], 1)),
+    ("Battery %", lambda s: _cell(s["battery"])),
+)
+
+
+class Recorder:
+    """Writes each second's main readings to a CSV file, one row a second. Each row is written out at
+    once, so a recording keeps everything up to the moment Pulse quits, however it quits."""
+
+    def __init__(self):
+        self.file = None
+
+    def start(self):
+        """Open a new file in record_folder(); OSError says why it couldn't."""
+        folder = record_folder()
+        os.makedirs(folder, exist_ok=True)
+        name = time.strftime("Pulse %Y-%m-%d %H.%M.%S")
+        for n in itertools.count(1):
+            self.path = os.path.join(folder, f"{name}.csv" if n == 1 else f"{name} ({n}).csv")
+            try:
+                self.file = open(self.path, "x", newline="", encoding="utf-8")  # never over another file
+                break
+            except FileExistsError:
+                continue
+        try:
+            self.writer = csv.writer(self.file)
+            self.writer.writerow([heading for heading, _ in RECORD_COLUMNS])
+            self.file.flush()
+        except OSError:  # a full disk, say: no recording at all, rather than one that can't be written
+            self.stop()
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            raise
+        self.started = time.monotonic()
+
+    def write(self, s):
+        self.writer.writerow([cell(s) for _, cell in RECORD_COLUMNS])
+        self.file.flush()
+
+    def stop(self):
+        """Close the file: (its path, how many seconds it recorded)."""
+        try:
+            self.file.close()
+        except OSError:
+            pass
+        self.file = None
+        return self.path, time.monotonic() - getattr(self, "started", time.monotonic())
+
+
+def reveal(path):
+    """Show a file in Finder, or in the file manager."""
+    if IS_MAC:
+        subprocess.Popen(["/usr/bin/open", "-R", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    def done(launcher, result):
+        try:
+            launcher.open_containing_folder_finish(result)
+        except GLib.Error:  # no file manager answers: open the folder in whatever opens folders
+            try:
+                Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(os.path.dirname(path)).get_uri(), None)
+            except GLib.Error:
+                pass  # nothing opens folders here
+    Gtk.FileLauncher(file=Gio.File.new_for_path(path)).open_containing_folder(None, None, done)
 
 
 class LivePage(Gtk.ScrolledWindow):
@@ -4234,6 +4334,10 @@ class PulseWindow(Adw.ApplicationWindow):
                                           tooltip_text="Pause updates")
         self.pause_btn.connect("toggled", self._on_pause)
         header.pack_start(self.pause_btn)
+        # recording goes on whatever the page and even while paused, so the button stays on every page
+        self.record_btn = Gtk.ToggleButton(icon_name="media-record-symbolic", action_name="win.record")
+        self.record_btn.add_css_class("record-btn")
+        header.pack_start(self.record_btn)
         about_btn = Gtk.Button(icon_name="help-about-symbolic", tooltip_text="About")
         about_btn.connect("clicked", self._show_about)
         header.pack_end(about_btn)
@@ -4251,7 +4355,7 @@ class PulseWindow(Adw.ApplicationWindow):
         self.stack.add_titled_with_icon(self.live, "live", "Live", "power-profile-performance-symbolic")
         # the zoom scales the pages but not the header bar, as a web browser does
         self.zoom_layout = ZoomLayout(self.zoom)
-        toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
+        self.toasts = toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
         self.apps = AppsPage(toasts)
         self.stack.add_titled_with_icon(self.apps, "apps", "Apps", "view-app-grid-symbolic")
         self.specs_page = SpecsPage(toasts)
@@ -4264,6 +4368,12 @@ class PulseWindow(Adw.ApplicationWindow):
             action.connect("activate", self._on_zoom, step)
             self.add_action(action)
         self._show_zoom()
+        self.recorder = Recorder()
+        record = Gio.SimpleAction.new_stateful("record", None, GLib.Variant.new_boolean(False))
+        record.connect("change-state", self._on_record)
+        self.add_action(record)
+        self._show_recording()
+        self.connect("close-request", self._on_close)
 
         self.sampler = Sampler()
         self.sampler.worker.show(self.stack.get_visible_child_name())
@@ -4303,6 +4413,11 @@ class PulseWindow(Adw.ApplicationWindow):
     def _tick(self):
         try:
             sample = self.last_sample = self.sampler.read()
+            if self.recorder.file:
+                try:
+                    self.recorder.write(sample)
+                except OSError as e:  # the disk filled up, or was taken away
+                    self._stop_recording(e.strerror or str(e))
             if not self.paused:
                 self.live.show(sample, self.sampler.history)
                 if self.stack.get_visible_child_name() == "apps":
@@ -4310,6 +4425,49 @@ class PulseWindow(Adw.ApplicationWindow):
         except Exception as e:  # never let one bad read kill the timer
             print("Pulse update error:", e)
         return True
+
+    # ------------------------------------------------------------ recording
+    def _on_record(self, action, value):
+        if not value.get_boolean():
+            self._stop_recording()
+            return
+        where = " › ".join(record_folder().split(os.sep)[-2:])  # Documents › Pulse
+        try:
+            self.recorder.start()
+        except OSError as e:
+            toast = Adw.Toast(timeout=0,
+                              title=GLib.markup_escape_text(f"Couldn't record to {where}: {e.strerror or e}"))
+            if IS_MAC and isinstance(e, PermissionError):  # macOS asks before an app may use Documents
+                toast.set_button_label("Open Settings")  # Privacy & Security › Files and Folders
+                toast.connect("button-clicked", lambda *_: subprocess.Popen(
+                    ["/usr/bin/open", MAC_FILES_PRIVACY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            self.toasts.add_toast(toast)
+            return
+        action.set_state(value)
+        self._show_recording()
+        self.toasts.add_toast(Adw.Toast(timeout=3, title=GLib.markup_escape_text(f"Recording to {where}")))
+
+    def _stop_recording(self, error=None):
+        path, seconds = self.recorder.stop()
+        self.lookup_action("record").set_state(GLib.Variant.new_boolean(False))
+        self._show_recording()
+        n = round(seconds)
+        length = f"{n} second{'' if n == 1 else 's'}" if seconds < 90 else format_duration(seconds)
+        where = " › ".join(os.path.dirname(path).split(os.sep)[-2:])
+        toast = Adw.Toast(timeout=0 if error else 6, button_label="Show", title=GLib.markup_escape_text(
+            f"Recording stopped: {error}" if error else f"Recorded {length} to {where}"))
+        toast.connect("button-clicked", lambda *_: reveal(path))
+        self.toasts.add_toast(toast)
+
+    def _on_close(self, _window):
+        if self.recorder.file:
+            self.recorder.stop()  # everything is written already; this only closes the file
+        return False
+
+    def _show_recording(self):
+        key = "⌘R" if IS_MAC else "Ctrl+R"
+        self.record_btn.set_tooltip_text(f"Stop recording ({key})" if self.recorder.file
+                                         else f"Record each second's readings to a file ({key})")
 
     def _default_size(self):
         """820 x 720, or bigger when zoomed in, so the pages keep their layout, up to most of the screen."""
@@ -4390,7 +4548,8 @@ class PulseApp(Adw.Application):
         mods = ("<Meta>", "<Control>") if IS_MAC else ("<Control>",)
         for action, keys in (("win.zoom-in", ("plus", "equal", "KP_Add")),
                              ("win.zoom-out", ("minus", "KP_Subtract")),
-                             ("win.zoom-reset", ("0", "KP_0"))):
+                             ("win.zoom-reset", ("0", "KP_0")),
+                             ("win.record", ("r",))):
             self.set_accels_for_action(action, [mod + key for mod in mods for key in keys])
         if IS_MAC:
             set_dock_icon(os.path.join(ICON_DIR, "Pulse.icns"))
