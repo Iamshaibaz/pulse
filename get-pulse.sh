@@ -238,6 +238,7 @@ On an older system you can use Homebrew on Linux instead: brew install Iamshaiba
     mkdir -p "$SHARE/icons"
     install -m 644 "$TMP/src/pulse.py" "$SHARE/pulse.py"
     install -m 644 "$TMP/src/icons/$APP_ID.svg" "$TMP/src/icons/Pulse.icns" "$SHARE/icons/"
+    install_symbolic_icons
     install -m 755 "$TMP/src/install.sh" "$SHARE/install.sh"
     "$SHARE/install.sh"  # makes ~/Applications/Pulse.app
     say "Or start it with: open ~/Applications/Pulse.app"
@@ -264,6 +265,7 @@ EOF
   $RUN mkdir -p "$SHARE/icons" "$BIN" "$APPS" "$ICONS"
   $RUN install -m 644 "$TMP/src/pulse.py" "$SHARE/pulse.py"
   $RUN install -m 644 "$TMP/src/icons/$APP_ID.svg" "$SHARE/icons/$APP_ID.svg"
+  install_symbolic_icons
   $RUN install -m 644 "$TMP/src/icons/$APP_ID.svg" "$ICONS/$APP_ID.svg"
   $RUN install -m 755 "$TMP/pulse" "$BIN/pulse"
   $RUN install -m 644 "$TMP/desktop" "$DESKTOP"
@@ -278,6 +280,16 @@ EOF
   local undo="--uninstall"
   if [ "$SYSTEM" = true ]; then undo="--system --uninstall"; fi
   say "To remove it later: curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash -s -- $undo"
+}
+
+# The icons Pulse draws in its own window, such as the Sensors card's thermometer. Pulse looks for them
+# in the icons folder next to pulse.py.
+install_symbolic_icons() {
+  local icon
+  for icon in "$TMP/src/icons/"*-symbolic.svg; do
+    [ -e "$icon" ] || continue  # releases before 1.3.0 have none
+    $RUN install -m 644 "$icon" "$SHARE/icons/"
+  done
 }
 
 main "$@"
