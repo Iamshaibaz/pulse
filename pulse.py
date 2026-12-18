@@ -563,6 +563,154 @@ def disk_path_volume():
     return [(DISK_PATH, DISK_PATH, "", du.total, du.used, du.free)]
 
 
+# graphics: AMD's driver tells its use in sysfs and NVIDIA's through its NVML library; the others (Intel's,
+# and most ARM boards') tell how long each app used the GPU in /proc/<pid>/fdinfo, as `intel_gpu_top`
+# and nvtop read it
+_gpu_devices = []  # the PCI display controllers, found once
+
+
+def _linux_gpu_devices():
+    if not _gpu_devices:
+        for dev in sorted(glob.glob(f"{SYSFS}/bus/pci/devices/*")):
+            if (_read(dev + "/class") or "").startswith("0x03"):
+                _gpu_devices.append({"dir": dev, "slot": os.path.basename(dev), "driver": _driver(dev),
+                                     "name": pci_device_name(dev)})
+        _gpu_devices.append(None)  # looked
+    return [g for g in _gpu_devices if g]
+
+
+class NvmlUtilization(ctypes.Structure):  # nvmlUtilization_t, <nvml.h>
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class NvmlMemory(ctypes.Structure):  # nvmlMemory_t
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class NvmlPciInfo(ctypes.Structure):  # nvmlPciInfo_t
+    _fields_ = [("busIdLegacy", ctypes.c_char * 16), ("domain", ctypes.c_uint), ("bus", ctypes.c_uint),
+                ("device", ctypes.c_uint), ("pciDeviceId", ctypes.c_uint), ("pciSubSystemId", ctypes.c_uint),
+                ("busId", ctypes.c_char * 32)]
+
+
+_nvml = []  # NVIDIA's library once started, or None where there is none
+
+
+def read_nvidia():
+    """Each NVIDIA GPU's use, by its PCI slot's last 7 characters ("01:00.0")."""
+    if not _nvml:
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            _nvml.append(lib if lib.nvmlInit_v2() == 0 else None)
+        except OSError:
+            _nvml.append(None)
+    lib, out = _nvml[0], {}
+    count = ctypes.c_uint()
+    if not lib or lib.nvmlDeviceGetCount_v2(ctypes.byref(count)):
+        return out
+    for i in range(count.value):
+        handle = ctypes.c_void_p()
+        pci = NvmlPciInfo()
+        if lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(handle)) or \
+                lib.nvmlDeviceGetPciInfo_v3(handle, ctypes.byref(pci)):
+            continue
+        util, mem, temp, power = NvmlUtilization(), NvmlMemory(), ctypes.c_uint(), ctypes.c_uint()
+        gpu = {"busy": None if lib.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) else util.gpu}
+        if not lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)):
+            gpu["memory"], gpu["memory_total"] = mem.used, mem.total
+        if not lib.nvmlDeviceGetTemperature(handle, 0, ctypes.byref(temp)):  # NVML_TEMPERATURE_GPU
+            gpu["temp"] = temp.value
+        if not lib.nvmlDeviceGetPowerUsage(handle, ctypes.byref(power)):  # in mW
+            gpu["power"] = power.value / 1000
+        out[pci.busId.decode()[-7:].lower()] = gpu
+    return out
+
+
+_drm_prev = {}  # (device, client) -> (when, {engine: GPU time used in ns, or (cycles, total cycles)})
+
+
+def read_drm_busy():
+    """How busy each GPU was since the last call, from its clients' fdinfo: {PCI slot or driver: %}, the
+    busiest engine's share of the time (3D, video, copying…). Only apps Pulse may look into count: the
+    user's own, which on a desktop includes the compositor that draws the screen."""
+    now, clients = time.monotonic(), {}
+    for pid in os.listdir(PROCFS):
+        if not pid.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"{PROCFS}/{pid}/fd")
+        except OSError:  # another user's, or gone
+            continue
+        for fd in fds:
+            try:
+                if not os.readlink(f"{PROCFS}/{pid}/fd/{fd}").startswith("/dev/dri/"):
+                    continue
+                with open(f"{PROCFS}/{pid}/fdinfo/{fd}") as f:
+                    info = dict((k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in f))
+            except OSError:
+                continue
+            device = info.get("drm-pdev") or info.get("drm-driver")
+            if not device or not info.get("drm-client-id"):
+                continue
+            engines = {}
+            for key, value in info.items():
+                if key.startswith("drm-engine-") and value.endswith(" ns"):  # "drm-engine-render: 1234 ns"
+                    # an engine class may have several engines, such as two for video
+                    capacity = _int(info.get(f"drm-engine-capacity-{key[11:]}")) or 1
+                    engines[key[11:]] = int(value.split()[0]) / capacity
+                elif key.startswith("drm-cycles-"):  # Intel's xe: busy cycles out of the GPU's total cycles
+                    total = _int(info.get(f"drm-total-cycles-{key[11:]}"))
+                    if total:
+                        engines[key[11:]] = (int(value.split()[0]), total)
+            clients[(device, info["drm-client-id"])] = (now, engines)  # an app's fds can share one client
+    busy = {}
+    for (device, client), (when, engines) in clients.items():
+        old = _drm_prev.get((device, client))
+        if not old:  # new since the last time: it counts from the next
+            busy.setdefault(device, {})
+            continue
+        shares = busy.setdefault(device, {})
+        for engine, value in engines.items():
+            before = old[1].get(engine)
+            if isinstance(value, tuple) and isinstance(before, tuple) and value[1] > before[1]:
+                share = (value[0] - before[0]) / (value[1] - before[1])
+            elif isinstance(value, float) and isinstance(before, float):
+                share = (value - before) / 1e9 / max(when - old[0], 1e-3)
+            else:
+                continue
+            shares[engine] = shares.get(engine, 0) + max(share, 0)
+    _drm_prev.clear()
+    _drm_prev.update(clients)
+    return {device: min(100 * max(shares.values(), default=0), 100) for device, shares in busy.items()}
+
+
+def read_gpus():
+    """Each GPU's use now: [{"name", "busy" %, "memory" and "memory_total" in bytes, "temp" in °C, "power"
+    in W, "own_apps": counted from the user's apps only}], leaving out what a GPU doesn't tell."""
+    drivers = {d["driver"] for d in _linux_gpu_devices()}
+    nvidia = read_nvidia() if "nvidia" in drivers else {}
+    drm = read_drm_busy() if not drivers or drivers - {"amdgpu", "nvidia"} else {}
+    gpus = []
+    for dev in _linux_gpu_devices():
+        gpu, path = {"name": dev["name"]}, dev["dir"]
+        if dev["driver"] == "amdgpu":
+            gpu["busy"] = _int(_read(path + "/gpu_busy_percent"))
+            gpu["memory"], gpu["memory_total"] = (_int(_read(path + f"/mem_info_vram_{k}")) for k in ("used", "total"))
+            for hwmon in glob.glob(path + "/hwmon/hwmon*")[:1]:
+                temp = _int(_read(hwmon + "/temp1_input"))  # m°C, at the chip's edge
+                power = _int(_read(hwmon + "/power1_average") or _read(hwmon + "/power1_input"))  # µW
+                gpu["temp"], gpu["power"] = temp and temp / 1000, power and power / 1e6
+        gpu.update(nvidia.get(dev["slot"][-7:].lower(), {}))
+        if gpu.get("busy") is None and dev["slot"] in drm:
+            gpu["busy"], gpu["own_apps"] = drm[dev["slot"]], True
+        if gpu.get("busy") is not None:
+            gpus.append(gpu)
+    if not _linux_gpu_devices():  # boards whose graphics aren't on PCI, such as the Raspberry Pi's
+        gpus = [{"name": f"Built-in graphics ({device})", "busy": share, "own_apps": True}
+                for device, share in drm.items() if ":" not in device]
+    return gpus
+
+
 # ---------------------------------------------------------------- macOS readers
 # The same readings as above, asked from the kernel through ctypes. The structs copy the macOS SDK
 # headers named next to them.
@@ -888,6 +1036,26 @@ def mac_read_volumes():
     return sorted(out, key=lambda v: (v[0] != "/", v[0]))
 
 
+def mac_read_gpus():
+    """Like read_gpus, from each GPU driver's performance statistics. Apple silicon's GPU shares the
+    memory with the processor: what it uses is part of the Memory card's."""
+    def read(accelerator):
+        stats = io_property(accelerator, "PerformanceStatistics") or {}
+        busy = stats.get("Device Utilization %", stats.get("GPU Activity(%)"))
+        if busy is None:
+            return None
+        name = io_property(accelerator, "model", IO_SEARCH_PARENTS)  # on the GPU itself, or its PCI card
+        name = (name.decode(errors="replace") if isinstance(name, bytes) else name or "GPU").strip("\0 ")
+        gpu = {"name": name, "busy": busy, "cores": io_property(accelerator, "gpu-core-count")}
+        if "vramUsedBytes" in stats:  # a graphics card with its own memory
+            gpu["memory"] = stats["vramUsedBytes"]
+            gpu["memory_total"] = stats["vramUsedBytes"] + stats.get("vramFreeBytes", 0) or None
+        elif "In use system memory" in stats:
+            gpu["memory"], gpu["shared"] = stats["In use system memory"], True
+        return gpu
+    return [gpu for gpu in io_services("IOAccelerator", read) if gpu]
+
+
 _if_names = {}  # interface index -> name
 
 
@@ -1200,6 +1368,7 @@ if IS_MAC:
     read_link_speeds = mac_read_link_speeds
     read_gateway = mac_read_gateway
     read_wifi = mac_read_wifi
+    read_gpus = mac_read_gpus
     read_cpu_temp = mac_read_cpu_temp
     read_battery = mac_read_battery
     read_uptime = mac_read_uptime
@@ -2974,7 +3143,7 @@ class Sampler:
     """Takes the readings once a second, works out rates from how much each counter grew since the last
     time, and keeps the last hour of the graphed ones."""
 
-    GRAPHED = ("cpu", "mem", "net_in", "net_out", "disk_read", "disk_write")
+    GRAPHED = ("cpu", "mem", "gpu", "net_in", "net_out", "disk_read", "disk_write")
 
     def __init__(self):
         self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
@@ -2989,6 +3158,7 @@ class Sampler:
                    page="live")
         worker.add("wifi", 3, read_wifi, page="live")
         worker.add("link speeds", 30, lambda: read_link_speeds(self.prev["net"]))
+        worker.add("graphics", 1 if IS_MAC else 2, read_gpus)  # Linux's may look through every app's files
         if IS_MAC:
             worker.add("port names", 60, mac_port_names)
         worker.start()
@@ -3052,6 +3222,8 @@ class Sampler:
         s["wifi"] = latest.get("wifi")
         s["link_speeds"] = latest.get("link speeds") or {}
         s["port_names"] = latest.get("port names") or {}
+        s["gpus"] = latest.get("graphics") or []
+        s["gpu"] = max((g["busy"] for g in s["gpus"]), default=None)  # the busiest's, for the graph
 
         disks = {}
         for name, (read, written, busy) in cur["disks"].items():
@@ -3156,6 +3328,15 @@ class LivePage(Gtk.ScrolledWindow):
             self.mem.details.append(w)
         root.append(self.mem)
 
+        # --- graphics: where a GPU tells how busy it is
+        self.gpu = ResourceCard("Graphics", "video-display-symbolic")
+        self.gpu_facts = Facts()
+        self.gpu_rows = RowList()
+        for w in (self.gpu_facts, self.gpu_rows):
+            self.gpu.details.append(w)
+        self.gpu.set_visible(False)
+        root.append(self.gpu)
+
         # --- network: received and sent, then each connection
         self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2)
         self.net.sub.set_label("Received ↓ and sent ↑")
@@ -3249,6 +3430,22 @@ class LivePage(Gtk.ScrolledWindow):
         return facts
 
     @staticmethod
+    def _gpu_facts(gpu):
+        facts = []
+        if gpu.get("memory") is not None and gpu.get("memory_total"):
+            facts.append(("Memory", f"{human_bytes(gpu['memory'])} of {human_bytes(gpu['memory_total'])}",
+                          "The graphics card's own memory in use"))
+        elif gpu.get("memory") is not None:
+            facts.append(("Memory", human_bytes(gpu["memory"]),
+                          "Memory the GPU is using now. It shares memory with the processor, so this is part "
+                          "of the Memory card's"))
+        if gpu.get("temp"):
+            facts.append(("Temperature", f"{gpu['temp']:.0f} °C"))
+        if gpu.get("power"):
+            facts.append(("Power", f"{gpu['power']:.0f} W"))
+        return facts
+
+    @staticmethod
     def _net_facts(s):
         note = "Since Pulse started, over the network hardware (Wi-Fi and Ethernet)"
         facts = [("Received", human_bytes(s["net_session"][0]), note), ("Sent", human_bytes(s["net_session"][1]), note)]
@@ -3301,6 +3498,8 @@ class LivePage(Gtk.ScrolledWindow):
 
         self.cpu.show_graph([recent("cpu", False)])
         self.mem.show_graph([recent("mem", False)])
+        if self.gpu.get_visible():
+            self.gpu.show_graph([recent("gpu", False)])
         for card, keys in ((self.net, ("net_in", "net_out")), (self.disk, ("disk_read", "disk_write"))):
             series = [recent(key, True) for key in keys]
             top = graph_top(max((v for values in series for v in values if v is not None), default=0))
@@ -3364,6 +3563,24 @@ class LivePage(Gtk.ScrolledWindow):
             self.swap.set("Swap", "None in use: macOS adds swap when memory runs short", "", 0)
         else:
             self.swap.set("Swap", "Off: no swap configured", "", 0)
+
+        # Graphics: one GPU's details under the graph, or a row for each of several
+        gpus = s["gpus"]
+        self.gpu.set_visible(bool(gpus))
+        if gpus:
+            self.gpu.values[0].set_label(f"{s['gpu']:.0f}%")
+            if len(gpus) == 1:
+                gpu = gpus[0]
+                self.gpu.sub.set_label(" · ".join(filter(None, (
+                    gpu["name"], gpu.get("cores") and f"{gpu['cores']} cores",
+                    gpu.get("own_apps") and "counting your own apps"))))
+                self.gpu_facts.set(self._gpu_facts(gpu))
+                self.gpu_rows.sync([])
+            else:
+                self.gpu.sub.set_label(f"{len(gpus)} GPUs; the graph follows the busiest")
+                self.gpu_facts.set([])
+                self.gpu_rows.sync([(str(i), g["name"], " · ".join(f"{f[0]} {f[1]}" for f in self._gpu_facts(g)),
+                                     f"{g['busy']:.0f}%") for i, g in enumerate(gpus)])
 
         # Network, then what came and went since Pulse started, how fast the router answers, each connection
         self.net.values[0].set_label(f"↓ {human_bytes(s['net_in'], True)}")
