@@ -324,7 +324,7 @@ def read_cpu_model():
     return "CPU"
 
 
-DISK_PATH, DISK_TITLE = "/", "Disk (/)"
+DISK_PATH = "/"
 DISK_UNIT = 1024  # bytes per KB on the Disk card
 
 
@@ -351,6 +351,99 @@ def read_processes():
         except (OSError, ValueError, IndexError):
             continue
     return procs
+
+
+# disks: whole ones only, not their partitions or what is built on them (loop devices, LVM, RAID,
+# encryption), so no byte is counted twice
+SKIP_BLOCK = ("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "drbd")
+
+
+def is_disk(name):
+    """Whether a /sys/block name is a disk of its own, not a virtual one or a hidden part of one."""
+    return not name.startswith(SKIP_BLOCK) and not re.search(r"boot\d|rpmb|^nvme\d+c\d+", name)
+
+
+def linux_disk_model(path):
+    """A disk's maker and model from its /sys/block folder, such as "Samsung SSD 980 PRO 1TB"; or ""."""
+    dev = path + "/device"
+    model = " ".join((_read(dev + "/model") or _read(dev + "/name") or "").split())
+    vendor = (_read(dev + "/vendor") or "").strip()  # SCSI's, such as "SanDisk"; a number on virtio
+    if model and vendor and vendor.upper() not in ("ATA", "NVME") and not vendor.startswith("0x") \
+            and not model.lower().startswith(vendor.lower()):
+        model = f"{vendor} {model}"
+    return model
+
+
+def read_disk_io():
+    """Bytes each disk has read and written since the computer started, and how long it was busy in ms:
+    {name: (read, written, busy)}."""
+    out = {}
+    for line in (_read(f"{PROCFS}/diskstats") or "").splitlines():
+        # major minor name reads merged sectors-read ms writes merged sectors-written ms in-flight busy-ms …
+        f = line.split()
+        # partitions are listed too, but have no folder of their own in /sys/block
+        if len(f) >= 13 and is_disk(f[2]) and os.path.exists(f"{SYSFS}/block/{f[2]}/device"):
+            out[f[2]] = (int(f[5]) * 512, int(f[9]) * 512, int(f[12]))  # always 512-byte sectors here
+    return out
+
+
+_disk_labels = {}  # disk -> (model, note): asked once each
+
+
+def disk_label(name):
+    """(model, note) for a disk that read_disk_io names, such as ("Samsung SSD 980 1TB", "nvme0n1")."""
+    if name not in _disk_labels:
+        path = f"{SYSFS}/block/{name}"
+        real = os.path.realpath(path)
+        removable = _read(path + "/removable") == "1" or "/usb" in real
+        virtual = name.startswith(("vd", "xvd")) or "/virtio" in real  # a virtual machine's: they have no model
+        _disk_labels[name] = (linux_disk_model(path) or ("Virtual disk" if virtual else "Disk"),
+                              f"{name} · removable" if removable else name)
+    return _disk_labels[name]
+
+
+# the file systems of disks: others are in memory (tmpfs), the system's own (proc, cgroup…), on the network
+# or read-only images (squashfs, iso9660), whose space says nothing
+LOCAL_FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3",
+                     "fuseblk", "zfs", "bcachefs", "jfs", "reiserfs", "hfsplus", "nilfs2"}
+FS_NAMES = {"vfat": "FAT", "exfat": "exFAT", "ntfs": "NTFS", "ntfs3": "NTFS", "fuseblk": "FUSE",
+            "apfs": "APFS", "hfs": "Mac OS Extended", "msdos": "FAT"}
+
+
+def _unescape_mount(text):
+    r"""/proc/mounts writes spaces and tabs in paths as octal, such as \040."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
+def read_volumes():
+    """The space on each mounted volume: [(mount point, name, file system, total, used, free)], "/"
+    first. A volume mounted twice (bind mounts, btrfs subvolumes, a ZFS pool's datasets) is there once."""
+    seen, out = set(), []
+    for line in (_read(f"{PROCFS}/self/mounts") or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        device, mount, kind = _unescape_mount(parts[0]), _unescape_mount(parts[1]), parts[2]
+        key = device.split("/")[0] if kind == "zfs" else device
+        # "/" always: in a container or a live session it is an overlay
+        if (mount != "/" and kind not in LOCAL_FILESYSTEMS) or key in seen or not os.path.isdir(mount):
+            continue
+        try:
+            st = os.statvfs(mount)
+        except OSError:
+            continue
+        if st.f_blocks:
+            seen.add(key)
+            name = os.path.basename(mount) if mount.startswith(("/media/", "/run/media/")) else mount
+            out.append((mount, name, FS_NAMES.get(kind, kind), st.f_blocks * st.f_frsize,
+                        (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_bavail * st.f_frsize))
+    return sorted(out, key=lambda v: (v[0] != "/", v[0]))
+
+
+def disk_path_volume():
+    """Where read_volumes finds none: the space where Pulse looks by default."""
+    du = shutil.disk_usage(DISK_PATH)
+    return [(DISK_PATH, DISK_PATH, "", du.total, du.used, du.free)]
 
 
 # ---------------------------------------------------------------- macOS readers
@@ -414,6 +507,18 @@ class ProcTaskInfo(ctypes.Structure):  # struct proc_taskinfo, <sys/proc_info.h>
 
 class Timeval(ctypes.Structure):  # struct timeval, <sys/_types/_timeval.h>
     _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", I32)]
+
+
+class StatFs(ctypes.Structure):  # struct statfs with 64-bit inode numbers, <sys/mount.h>
+    _fields_ = [("f_bsize", U32), ("f_iosize", I32), ("f_blocks", U64), ("f_bfree", U64), ("f_bavail", U64),
+                ("f_files", U64), ("f_ffree", U64), ("f_fsid", I32 * 2), ("f_owner", U32), ("f_type", U32),
+                ("f_flags", U32), ("f_fssubtype", U32), ("f_fstypename", ctypes.c_char * 16),
+                ("f_mntonname", ctypes.c_char * 1024), ("f_mntfromname", ctypes.c_char * 1024),
+                ("f_flags_ext", U32), ("f_reserved", U32 * 7)]
+
+
+MNT_RDONLY, MNT_LOCAL, MNT_DONTBROWSE = 0x1, 0x1000, 0x100000  # <sys/mount.h>
+MNT_NOWAIT = 2  # getfsstat: what each file system last said, without asking (a network one could hang)
 
 
 def mac_sysctl(name, buf):
@@ -609,6 +714,63 @@ def mac_read_swap_bytes():
     return vm.swapins * _VM_PAGE, vm.swapouts * _VM_PAGE
 
 
+_mac_disks = {}  # BSD name -> (model, note, counted): asked once each
+
+
+def mac_read_disk_io():
+    """Like read_disk_io, from each disk driver's statistics. Disk images are left out: what they read
+    comes from a real disk, which counts it already. macOS keeps no busy time to compare, so that's None."""
+    def read(driver):
+        name = io_property(driver, "BSD Name", IO_SEARCH_CHILDREN)
+        if name and name not in _mac_disks:
+            chars = io_property(driver, "Device Characteristics", IO_SEARCH_PARENTS) or {}
+            proto = io_property(driver, "Protocol Characteristics", IO_SEARCH_PARENTS) or {}
+            where = proto.get("Physical Interconnect Location") or ""  # Internal, External, or File
+            _mac_disks[name] = ((chars.get("Product Name") or name).strip(),
+                                f"{name} · {where.lower()}" if where else name,
+                                proto.get("Physical Interconnect") != "Virtual Interface" and where != "File")
+        return name, io_property(driver, "Statistics")
+    out = {}
+    for name, stats in io_services("IOBlockStorageDriver", read):
+        if name and isinstance(stats, dict) and _mac_disks[name][2]:
+            out[name] = (stats.get("Bytes (Read)", 0), stats.get("Bytes (Write)", 0), None)
+    return out
+
+
+def mac_disk_label(name):
+    return _mac_disks.get(name, (name, name))[:2]
+
+
+def mac_read_volumes():
+    """Like read_volumes: the volumes Finder shows. "/" stands for the startup disk, whose volumes share
+    their space, so what's used is all of it but what's free."""
+    count = _getfsstat(None, 0, MNT_NOWAIT)
+    found = (StatFs * (max(count, 0) + 4))()  # room for any mounted meanwhile
+    count = _getfsstat(found, ctypes.sizeof(found), MNT_NOWAIT)
+    names = {}
+    try:  # "/" is "Macintosh HD", or as its owner renamed it: /Volumes has a link to it by that name
+        for entry in os.scandir("/Volumes"):
+            if entry.is_symlink() and os.path.realpath(entry.path) == "/":
+                names["/"] = entry.name
+    except OSError:
+        pass
+    out = []
+    for listed in found[:max(count, 0)]:
+        mount = listed.f_mntonname.decode(errors="replace")
+        flags = listed.f_flags
+        # local and shown in Finder; read-only ones but the system's are disk images, full by design
+        if not flags & MNT_LOCAL or flags & MNT_DONTBROWSE or (flags & MNT_RDONLY and mount != "/"):
+            continue
+        st = StatFs()
+        if _statfs(mount.encode(), ctypes.byref(st)) or not st.f_blocks:  # fresh numbers, local only
+            continue
+        total, free = st.f_blocks * st.f_bsize, st.f_bavail * st.f_bsize
+        kind = st.f_fstypename.decode(errors="replace")
+        out.append((mount, names.get(mount) or os.path.basename(mount) or mount, FS_NAMES.get(kind, kind),
+                    total, total - free, free))
+    return sorted(out, key=lambda v: (v[0] != "/", v[0]))
+
+
 _if_names = {}  # interface index -> name
 
 
@@ -799,6 +961,12 @@ if IS_MAC:
     _pset = ctypes.c_uint()
     _libc.processor_set_default(_HOST, ctypes.byref(_pset))  # its name port, which anyone may ask
     _PSET = _pset.value
+    # Intel Macs need the 64-bit-inode versions, which the SDK picks by these names; Apple silicon has
+    # only those, under the plain names
+    _getfsstat = getattr(_libc, "getfsstat$INODE64", None) or _libc.getfsstat
+    _getfsstat.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    _statfs = getattr(_libc, "statfs$INODE64", None) or _libc.statfs
+    _statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
 
     _VP = ctypes.c_void_p
     _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -840,6 +1008,9 @@ if IS_MAC:
     read_meminfo = mac_read_meminfo
     read_memory_pressure = mac_read_memory_pressure
     read_swap_bytes = mac_read_swap_bytes
+    read_disk_io = mac_read_disk_io
+    disk_label = mac_disk_label
+    read_volumes = mac_read_volumes
     read_interfaces = mac_read_interfaces
     read_cpu_temp = mac_read_cpu_temp
     read_battery = mac_read_battery
@@ -848,7 +1019,7 @@ if IS_MAC:
     read_cpu_model = mac_read_cpu_model
     read_processes = mac_read_processes
     if os.path.isdir(MAC_DATA_VOLUME):  # "/" is the small read-only system volume
-        DISK_PATH, DISK_TITLE = MAC_DATA_VOLUME, "Disk"
+        DISK_PATH = MAC_DATA_VOLUME
     DISK_UNIT = 1000  # as Finder and System Settings count disks (memory stays in 1024s, as Activity Monitor)
 
 
@@ -1316,16 +1487,10 @@ def linux_disks():
     for path in sorted(glob.glob(f"{SYSFS}/block/*")):
         name = os.path.basename(path)
         size = (_int(_read(path + "/size")) or 0) * 512  # in 512-byte sectors, whatever the disk's own
-        if not size or name.startswith(("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "drbd")) \
-                or re.search(r"boot\d|rpmb|^nvme\d+c\d+", name):  # eMMC's hidden parts, NVMe's paths
+        if not size or not is_disk(name):
             continue
         real, dev = os.path.realpath(path), path + "/device"
-        model = " ".join((_read(dev + "/model") or _read(dev + "/name") or "").split())
-        vendor = (_read(dev + "/vendor") or "").strip()  # SCSI's, such as "SanDisk"; a number on virtio
-        if model and vendor and vendor.upper() not in ("ATA", "NVME") and not vendor.startswith("0x") \
-                and not model.lower().startswith(vendor.lower()):
-            model = f"{vendor} {model}"
-        disk = {"model": model or name, "size": size, "internal": _read(path + "/removable") != "1"}
+        disk = {"model": linux_disk_model(path) or name, "size": size, "internal": _read(path + "/removable") != "1"}
         if name.startswith("nvme"):
             pci_dev = os.path.realpath(dev + "/device")
             disk["kind"] = "NVMe SSD"
@@ -2226,36 +2391,7 @@ class RowList(Gtk.Box):
         self.set_visible(bool(items))
 
 
-def stat_card(title, icon):
-    """A rounded card with a title, a big value, a progress bar and a subtitle."""
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    box.add_css_class("card")
-    box.add_css_class("glass")
-    box.add_css_class("stat-card")
-    head = Gtk.Box(spacing=8)
-    img = Gtk.Image.new_from_icon_name(icon)
-    img.add_css_class("dim-label")
-    lbl = Gtk.Label(label=title, xalign=0)
-    lbl.add_css_class("heading")
-    lbl.add_css_class("dim-label")
-    head.append(img)
-    head.append(lbl)
-    value = Gtk.Label(label="—", xalign=0)
-    value.add_css_class("title-1")
-    bar = Gtk.LevelBar(min_value=0, max_value=1)
-    bar.add_offset_value("low", 0.6)
-    bar.add_offset_value("high", 0.85)
-    bar.add_offset_value("full", 1.0)
-    sub = Gtk.Label(label="", xalign=0)
-    sub.add_css_class("caption")
-    sub.add_css_class("dim-label")
-    for w in (head, value, bar, sub):
-        box.append(w)
-    return box, value, bar, sub
-
-
 CSS = b"""
-.stat-card { padding: 18px; }
 .big-section { padding: 18px; }
 .core-label { font-size: 0.8em; }
 /* the dots that tell a graph's two lines apart, in their colours */
@@ -2610,17 +2746,18 @@ class Sampler:
     """Takes the readings once a second, works out rates from how much each counter grew since the last
     time, and keeps the last hour of the graphed ones."""
 
-    GRAPHED = ("cpu", "mem", "net_in", "net_out")
+    GRAPHED = ("cpu", "mem", "net_in", "net_out", "disk_read", "disk_write")
 
     def __init__(self):
         self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
         self.prev = self._counters()
-        self.space = (-math.inf, None)  # (when read, disk space): read every few seconds
+        self.space = (-math.inf, [])  # (when read, each volume's space): read every few seconds
 
     @staticmethod
     def _counters():
         return {"time": time.monotonic(), "cpu": read_cpu_times(), "net": read_interfaces(),
-                "procs": read_processes(), "swap": _safe("swap traffic", read_swap_bytes, (0, 0))}
+                "procs": read_processes(), "swap": _safe("swap traffic", read_swap_bytes, (0, 0)),
+                "disks": _safe("disk traffic", read_disk_io, {})}
 
     def read(self):
         """This second's readings, as a dict."""
@@ -2665,9 +2802,20 @@ class Sampler:
         s["net_in"] = sum(nets[n]["in"] for n in counted)
         s["net_out"] = sum(nets[n]["out"] for n in counted)
 
+        disks = {}
+        for name, (read, written, busy) in cur["disks"].items():
+            old = prev["disks"].get(name)
+            disks[name] = {"read": max(read - old[0], 0) / dt if old else 0.0,
+                           "write": max(written - old[1], 0) / dt if old else 0.0,
+                           # ms busy in the last second's 1000: a share, as iostat's %util
+                           "busy": min(max(busy - old[2], 0) / (10 * dt), 100) if old and busy is not None else None}
+        s["disks"] = disks
+        s["disk_read"] = sum(d["read"] for d in disks.values())
+        s["disk_write"] = sum(d["write"] for d in disks.values())
         if cur["time"] - self.space[0] >= 5:
-            self.space = (cur["time"], _safe("disk space", lambda: shutil.disk_usage(DISK_PATH), None))
-        s["space"] = self.space[1]
+            self.space = (cur["time"], _safe("volumes", read_volumes, [])
+                          or _safe("disk space", disk_path_volume, []))
+        s["volumes"] = self.space[1]
         s["temp"] = read_cpu_temp()
         s["battery"] = read_battery()
         s["uptime"] = read_uptime()
@@ -2762,9 +2910,15 @@ class LivePage(Gtk.ScrolledWindow):
         self.net.sub.set_label("Received ↓ and sent ↑")
         root.append(self.net)
 
-        # --- disk space
-        (disk, self.disk_val, self.disk_bar, self.disk_sub) = stat_card(DISK_TITLE, "drive-harddisk-symbolic")
-        root.append(disk)
+        # --- disks: how fast they read and write, each disk, then each volume's space
+        self.disk = ResourceCard("Disks", "drive-harddisk-symbolic", values=2)
+        self.disk_rows = RowList()
+        space = Gtk.Label(label="Space", xalign=0, margin_top=6)
+        space.add_css_class("heading")
+        self.volumes = RowList(bar=True)
+        for w in (self.disk_rows, space, self.volumes):
+            self.disk.details.append(w)
+        root.append(self.disk)
 
         # --- small facts: temperature, battery
         facts = Adw.PreferencesGroup(title="Right now")
@@ -2856,9 +3010,10 @@ class LivePage(Gtk.ScrolledWindow):
 
         self.cpu.show_graph([recent("cpu", False)])
         self.mem.show_graph([recent("mem", False)])
-        down, up = recent("net_in", True), recent("net_out", True)
-        top = graph_top(max((v for v in down + up if v is not None), default=0))
-        self.net.show_graph([down, up], top, human_bytes(top, True))
+        for card, keys in ((self.net, ("net_in", "net_out")), (self.disk, ("disk_read", "disk_write"))):
+            series = [recent(key, True) for key in keys]
+            top = graph_top(max((v for values in series for v in values if v is not None), default=0))
+            card.show_graph(series, top, human_bytes(top, True).replace(".0 ", " "))  # "500 MB/s"
 
     def show(self, s, history):
         self.history = history
@@ -2923,13 +3078,31 @@ class LivePage(Gtk.ScrolledWindow):
         self.net.values[0].set_label(f"↓ {human_bytes(s['net_in'], True)}")
         self.net.values[1].set_label(f"↑ {human_bytes(s['net_out'], True)}")
 
-        # Disk space
-        du = s["space"]
-        if du:
-            self.disk_val.set_label(f"{du.used / du.total * 100:.0f}%")
-            self.disk_bar.set_value(du.used / du.total)
-            self.disk_sub.set_label(
-                f"{human_bytes(du.free, base=DISK_UNIT)} free of {human_bytes(du.total, base=DISK_UNIT)}")
+        # Disks: what each reads and writes (with how busy it is, where Linux says), then each volume's space
+        self.disk.values[0].set_label(f"R {human_bytes(s['disk_read'], True)}")
+        self.disk.values[1].set_label(f"W {human_bytes(s['disk_write'], True)}")
+        disks = sorted(s["disks"].items())
+        self.disk.title.set_label("Disk" if len(disks) == 1 else "Disks")
+        # one disk's row would only repeat the card's numbers, unless it can say how busy the disk is
+        rows = len(disks) > 1 or any(d["busy"] is not None for _, d in disks)
+        self.disk.sub.set_label(f"{disk_label(disks[0][0])[0]} · read (R) and written (W)"
+                                if len(disks) == 1 and not rows else "Read (R) and written (W)")
+        items = []
+        for name, d in disks if rows else []:
+            model, note = disk_label(name)
+            if d["busy"] is not None:
+                note += f" · busy {d['busy']:.0f}%"
+            speeds = f"R {human_bytes(d['read'], True)}  ·  W {human_bytes(d['write'], True)}"
+            items.append((name, model, note, speeds))
+        self.disk_rows.sync(items)
+        items = []
+        for mount, name, kind, total, used, free in s["volumes"]:
+            share = used / (used + free) if used + free else 0
+            # on Linux, where a drive named by its label is mounted; a Mac's are where Finder shows them
+            where = " · ".join(filter(None, (mount if name != mount and not IS_MAC else "", kind)))
+            items.append((mount, name, f"{where + ' · ' if where else ''}{human_bytes(free, base=DISK_UNIT)} free "
+                                       f"of {human_bytes(total, base=DISK_UNIT)}", f"{share * 100:.0f}%", share))
+        self.volumes.sync(items)
 
         # Temperature and battery
         t = s["temp"]
