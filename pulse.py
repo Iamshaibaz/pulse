@@ -22,8 +22,10 @@ import socket
 import struct
 import platform
 import plistlib
+import itertools
 import threading
 import subprocess
+from collections import deque
 
 import gi
 
@@ -35,12 +37,14 @@ except ImportError:
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gsk", "4.0")
-from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Gsk  # noqa: E402
+gi.require_version("Pango", "1.0")
+from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Gsk, Pango  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
 VERSION = "1.2.0"  # install.sh reads it from here for the Mac app
 REFRESH_MS = 1000
-HISTORY = 60  # seconds of CPU history in the graph
+HISTORY = 3600  # seconds of readings kept for the graphs: an hour
+GRAPH_RANGES = {60: "1 min", 600: "10 min", 3600: "1 hour"}  # what the graphs can show, in seconds
 IS_MAC = sys.platform == "darwin"
 ICON_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icons")
 # pulse.py also works copied on its own; then it uses the desktop's generic monitor icon
@@ -117,16 +121,22 @@ def read_interfaces():
     return out
 
 
-def net_totals(interfaces):
-    """Bytes received and sent over the network hardware, from read_interfaces().
+def hardware_ifaces(interfaces):
+    """The interfaces of read_interfaces() whose traffic makes the network's total.
 
     Only adapters count: a VPN's traffic also crosses the Wi-Fi or Ethernet port, and so does a
     container's or a virtual machine's, through their bridges, so adding those up would count the same
     bytes two or three times. Where there is no adapter at all, as inside a container, every interface but
-    loopback counts."""
-    hw = [v for v in interfaces.values() if v[2] in ("wifi", "ethernet")]
-    use = hw or [v for v in interfaces.values() if v[2] != "loopback"]
-    return sum(v[0] for v in use), sum(v[1] for v in use)
+    loopback and VPNs counts."""
+    hw = [name for name, v in interfaces.items() if v[2] in ("wifi", "ethernet")]
+    return hw or [name for name, v in interfaces.items() if v[2] not in ("loopback", "vpn")] \
+        or [name for name, v in interfaces.items() if v[2] != "loopback"]
+
+
+def net_totals(interfaces):
+    """Bytes received and sent over the network hardware, from read_interfaces()."""
+    names = hardware_ifaces(interfaces)
+    return sum(interfaces[n][0] for n in names), sum(interfaces[n][1] for n in names)
 
 
 def read_net_bytes():
@@ -343,7 +353,7 @@ def mac_read_cpu_times():
 
 
 def mac_read_meminfo():
-    """Memory and swap in bytes, under the /proc/meminfo names that _update uses."""
+    """Memory and swap in bytes, under the /proc/meminfo names that the Sampler uses."""
     vm = VMStatistics64()
     count = ctypes.c_uint(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int))  # HOST_VM_INFO64_COUNT
     if _libc.host_statistics64(_HOST, HOST_VM_INFO64, ctypes.byref(vm), ctypes.byref(count)):
@@ -1636,16 +1646,52 @@ def _write_test(path, block, size, seconds, direct):
 
 
 # ---------------------------------------------------------------- widgets
-class CpuGraph(Gtk.DrawingArea):
+def squeeze(values, points, peak):
+    """values (oldest first; None before there was a reading) as at most `points` numbers, each standing
+    for a stretch of them: its peak, or its average. None where a stretch has no reading."""
+    n = len(values)
+    if n <= points:
+        return list(values)
+    out = []
+    for i in range(points):
+        part = [v for v in values[i * n // points:(i + 1) * n // points] if v is not None]
+        out.append((max(part) if peak else sum(part) / len(part)) if part else None)
+    return out
+
+
+def graph_top(peak):
+    """The top of a speed graph: a round number of bytes per second at or above peak (1, 2 or 5 times a
+    power of ten, in KB, MB or GB), and at least 1 KB/s, so a quiet line stays near the bottom."""
+    peak = max(peak, 1024.0)
+    unit = 1024 ** min(int(math.log(peak, 1024)), 4)
+    for times in (1, 2, 5, 10, 20, 50, 100, 200, 500):
+        if peak <= times * unit:
+            return times * unit
+    return 1024 * unit
+
+
+# the graph's two lines: (fill's top colour, line's colours from oldest to newest, newest value's dot)
+GRAPH_STYLES = (
+    ((0.49, 0.36, 1.0, 0.42), ((0, 0.13, 0.72, 0.95), (0.55, 0.47, 0.35, 1.0), (1, 0.93, 0.29, 0.60)),
+     (0.93, 0.29, 0.60)),  # violet fill, a cyan line through violet to pink
+    ((0.98, 0.66, 0.20, 0.24), ((0, 0.98, 0.80, 0.27), (1, 0.98, 0.48, 0.20)),
+     (0.98, 0.48, 0.20)),  # amber fill, a yellow line to orange
+)
+
+
+class HistoryGraph(Gtk.DrawingArea):
+    """One reading over time, such as the processor's use, or two (a speed in and out), the newest at the
+    right. The caller gives the values already squeezed to the width, and the value at the top."""
+
     def __init__(self):
         super().__init__()
-        self.values = [0.0] * HISTORY
+        self.series, self.top = [[]], 100.0
         self.set_content_height(110)
         self.set_hexpand(True)
         self.set_draw_func(self._draw)
 
-    def push(self, v):
-        self.values = self.values[1:] + [v]
+    def show(self, series, top):
+        self.series, self.top = series, top or 1.0
         self.queue_draw()
 
     def _draw(self, area, cr, w, h):
@@ -1660,37 +1706,44 @@ class CpuGraph(Gtk.DrawingArea):
         cr.stroke()
 
         pad = 5  # room for the dot on the newest value
-        step = max(w - pad, 1) / (HISTORY - 1)
-        pts = [(i * step, h - (v / 100) * (h - 2 * pad) - pad) for i, v in enumerate(self.values)]
-        # filled area: violet fading to clear, under a smooth curve
-        self._curve(cr, pts)
-        cr.line_to(pts[-1][0], h)
-        cr.line_to(0, h)
-        cr.close_path()
-        fill = cairo.LinearGradient(0, 0, 0, h)
-        fill.add_color_stop_rgba(0, 0.49, 0.36, 1.0, 0.42)
-        fill.add_color_stop_rgba(1, 0.24, 0.70, 1.0, 0.0)
-        cr.set_source(fill)
-        cr.fill()
-        # line: cyan for old values through violet to pink for the newest
-        self._curve(cr, pts)
-        line = cairo.LinearGradient(0, 0, w, 0)
-        line.add_color_stop_rgb(0, 0.13, 0.72, 0.95)
-        line.add_color_stop_rgb(0.55, 0.47, 0.35, 1.0)
-        line.add_color_stop_rgb(1, 0.93, 0.29, 0.60)
-        cr.set_source(line)
-        cr.set_line_width(2.5)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.stroke()
-        # newest value: a dot with a soft halo
-        x, y = pts[-1]
-        cr.arc(x, y, 5, 0, math.tau)
-        cr.set_source_rgba(0.93, 0.29, 0.60, 0.25)
-        cr.fill()
-        cr.arc(x, y, 2.5, 0, math.tau)
-        cr.set_source_rgb(0.93, 0.29, 0.60)
-        cr.fill()
+        for values, (fill_rgba, line_stops, dot) in reversed(list(zip(self.series, GRAPH_STYLES))):
+            first = next((i for i, v in enumerate(values) if v is not None), None)
+            if first is None or len(values) < 2:
+                continue
+            # the line starts where the readings do: before Pulse started there were none
+            step = max(w - pad, 1) / (len(values) - 1)
+            pts = [(i * step, h - min(max(values[i] or 0, 0) / self.top, 1) * (h - 2 * pad) - pad)
+                   for i in range(first, len(values))]
+            if len(pts) < 2:
+                pts.insert(0, (pts[0][0] - step, pts[0][1]))
+            # filled area fading to clear, under a smooth curve
+            self._curve(cr, pts)
+            cr.line_to(pts[-1][0], h)
+            cr.line_to(pts[0][0], h)
+            cr.close_path()
+            fill = cairo.LinearGradient(0, 0, 0, h)
+            fill.add_color_stop_rgba(0, *fill_rgba)
+            fill.add_color_stop_rgba(1, *fill_rgba[:3], 0.0)
+            cr.set_source(fill)
+            cr.fill()
+            # the line, from old values to the newest
+            self._curve(cr, pts)
+            line = cairo.LinearGradient(0, 0, w, 0)
+            for stop in line_stops:
+                line.add_color_stop_rgb(*stop)
+            cr.set_source(line)
+            cr.set_line_width(2.5)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.stroke()
+            # newest value: a dot with a soft halo
+            x, y = pts[-1]
+            cr.arc(x, y, 5, 0, math.tau)
+            cr.set_source_rgba(*dot, 0.25)
+            cr.fill()
+            cr.arc(x, y, 2.5, 0, math.tau)
+            cr.set_source_rgb(*dot)
+            cr.fill()
 
     @staticmethod
     def _curve(cr, pts):
@@ -1703,6 +1756,110 @@ class CpuGraph(Gtk.DrawingArea):
         cr.move_to(*pts[0])
         for i, ((x0, y0), (x1, y1)) in enumerate(zip(pts, pts[1:])):
             cr.curve_to(x0 + t, y0 + m[i] * t, x1 - t, y1 - m[i + 1] * t, x1, y1)
+
+
+class ResourceCard(Gtk.Box):
+    """A glass card for one part of the computer: its icon and name with the reading now, a line under
+    them, a graph of the reading over time, then details. With two readings in the graph (such as in and
+    out), each value at the top gets its line's coloured dot."""
+
+    def __init__(self, title, icon, values=1):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for cls in ("card", "glass", "big-section"):
+            self.add_css_class(cls)
+        head = Gtk.Box(spacing=8)
+        img = Gtk.Image.new_from_icon_name(icon)
+        img.add_css_class("dim-label")
+        self.title = Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.title.add_css_class("heading")
+        head.append(img)
+        head.append(self.title)
+        self.values = []
+        for i in range(values):
+            if values > 1:
+                dot = Gtk.Label(label="●", margin_start=6)
+                dot.add_css_class(f"series-{'ab'[i]}")
+                head.append(dot)
+            value = Gtk.Label(label="—")
+            value.add_css_class("title-2" if values == 1 else "title-4")
+            value.add_css_class("numeric")
+            head.append(value)
+            self.values.append(value)
+        self.sub = Gtk.Label(xalign=0, wrap=True)
+        self.sub.add_css_class("dim-label")
+        self.graph = HistoryGraph()
+        self.scale = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START, margin_start=2)
+        self.scale.add_css_class("caption")
+        self.scale.add_css_class("dim-label")
+        overlay = Gtk.Overlay(child=self.graph, margin_top=4)
+        overlay.add_overlay(self.scale)
+        self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
+        for w in (head, self.sub, overlay, self.details):
+            self.append(w)
+
+    def show_graph(self, series, top=100.0, scale=None):
+        self.graph.show(series, top)
+        self.scale.set_label(scale or "")
+        self.scale.set_visible(bool(scale))
+
+
+class InfoRow(Gtk.Box):
+    """A line in a card's details: a name with a note under it, a value at the right, and if asked a
+    level bar across the bottom."""
+
+    def __init__(self, bar=False):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        line = Gtk.Box(spacing=12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
+        self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.note = Gtk.Label(xalign=0, wrap=True)
+        self.note.add_css_class("caption")
+        self.note.add_css_class("dim-label")
+        text.append(self.title)
+        text.append(self.note)
+        self.value = Gtk.Label(xalign=1, valign=Gtk.Align.CENTER, justify=Gtk.Justification.RIGHT)
+        self.value.add_css_class("numeric")
+        line.append(text)
+        line.append(self.value)
+        self.append(line)
+        self.bar = None
+        if bar:
+            self.bar = Gtk.LevelBar(min_value=0, max_value=1)
+            self.bar.add_offset_value("low", 0.6)
+            self.bar.add_offset_value("high", 0.85)
+            self.bar.add_offset_value("full", 1.0)
+            self.append(self.bar)
+
+    def set(self, title, note="", value="", level=None):
+        self.title.set_label(title)
+        self.note.set_label(note or "")
+        self.note.set_visible(bool(note))
+        self.value.set_label(value or "")
+        if self.bar is not None:
+            self.bar.set_value(min(max(level or 0, 0), 1))
+
+
+class RowList(Gtk.Box):
+    """InfoRows for a list that changes, such as the disks or the network connections: rows are kept by
+    key, so a row that stays only gets its new text."""
+
+    def __init__(self, bar=False, spacing=10):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+        self.bar = bar
+        self.rows = {}
+
+    def sync(self, items):
+        """items: (key, title, note, value[, level]) for each row, in order."""
+        keys = [item[0] for item in items]
+        if keys != list(self.rows):
+            while self.get_first_child():
+                self.remove(self.get_first_child())
+            self.rows = {key: self.rows.get(key) or InfoRow(self.bar) for key in keys}
+            for row in self.rows.values():
+                self.append(row)
+        for key, *args in items:
+            self.rows[key].set(*args)
+        self.set_visible(bool(items))
 
 
 def stat_card(title, icon):
@@ -1737,6 +1894,9 @@ CSS = b"""
 .stat-card { padding: 18px; }
 .big-section { padding: 18px; }
 .core-label { font-size: 0.8em; }
+/* the dots that tell a graph's two lines apart, in their colours */
+.series-a { color: #ed4a99; }
+.series-b { color: #fa7a33; }
 
 /* Glass: GTK has no backdrop blur, so the window gets a soft colourful backdrop and the cards are
    frosted panes on top of it. The window carries .pulse, plus .dark while the system is dark. */
@@ -2082,6 +2242,264 @@ class ZoomLayout(Gtk.LayoutManager):
         child.allocate(w, h, -1, None if zoom == 1 else Gsk.Transform.new().scale(zoom, zoom))
 
 
+class Sampler:
+    """Takes the readings once a second, works out rates from how much each counter grew since the last
+    time, and keeps the last hour of the graphed ones."""
+
+    GRAPHED = ("cpu", "mem", "net_in", "net_out")
+
+    def __init__(self):
+        self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
+        self.prev = self._counters()
+        self.space = (-math.inf, None)  # (when read, disk space): read every few seconds
+
+    @staticmethod
+    def _counters():
+        return {"time": time.monotonic(), "cpu": read_cpu_times(), "net": read_interfaces(),
+                "procs": read_processes()}
+
+    def read(self):
+        """This second's readings, as a dict."""
+        cur, prev = self._counters(), self.prev
+        self.prev = cur
+        dt = max(cur["time"] - prev["time"], 1e-3)
+        s = {"time": time.time(), "dt": dt}
+
+        usages = []
+        for (pi, pt, *_), (ci, ct, *_) in zip(prev["cpu"], cur["cpu"]):
+            total = ct - pt
+            usages.append(0.0 if total <= 0 else 100 * (1 - (ci - pi) / total))
+        s["cpu"], s["cores"] = usages[0], usages[1:]
+
+        mi = read_meminfo()
+        s["mem_total"] = total = mi.get("MemTotal", 1)
+        s["mem_used"] = total - mi.get("MemAvailable", 0)
+        s["mem"] = 100 * s["mem_used"] / total
+        s["swap_total"] = mi.get("SwapTotal", 0)
+        s["swap_used"] = s["swap_total"] - mi.get("SwapFree", 0)
+
+        nets = {}
+        for name, (rx, tx, kind) in cur["net"].items():
+            old = prev["net"].get(name)
+            nets[name] = {"kind": kind, "in": max(rx - old[0], 0) / dt if old else 0.0,
+                          "out": max(tx - old[1], 0) / dt if old else 0.0}
+        counted = hardware_ifaces(cur["net"])
+        s["nets"] = nets
+        s["net_in"] = sum(nets[n]["in"] for n in counted)
+        s["net_out"] = sum(nets[n]["out"] for n in counted)
+
+        if cur["time"] - self.space[0] >= 5:
+            self.space = (cur["time"], _safe("disk space", lambda: shutil.disk_usage(DISK_PATH), None))
+        s["space"] = self.space[1]
+        s["temp"] = read_cpu_temp()
+        s["battery"] = read_battery()
+        s["uptime"] = read_uptime()
+
+        # apps: their share of the whole processor since the last reading, grouped by name
+        ncores = max(len(usages) - 1, 1)
+        by_name = {}
+        for pid, (name, ticks, rss) in cur["procs"].items():
+            old = prev["procs"].get(pid)
+            delta = ticks - old[1] if old and old[0] == name else 0
+            c, m = by_name.get(name, (0.0, 0))
+            by_name[name] = (c + 100 * (delta / CLK) / dt / ncores, m + rss)
+        s["apps"] = sorted(by_name.items(), key=lambda kv: kv[1], reverse=True)
+
+        for key in self.GRAPHED:
+            self.history[key].append(s[key])
+        return s
+
+
+class LivePage(Gtk.ScrolledWindow):
+    """The Live page: a card for each part of the computer with its reading now and a graph of the last
+    minute, 10 minutes or hour, then the sensors, the battery and the busiest apps."""
+
+    def __init__(self):
+        super().__init__(vexpand=True)
+        clamp = Adw.Clamp(maximum_size=900)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                       margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        clamp.set_child(root)
+        self.set_child(clamp)
+        self.history = None
+        self.os_name = read_os_name()
+        self.cpu_model = read_cpu_model()
+
+        # --- hero: the computer's name, its system and uptime; and how far back the graphs go
+        hero = Gtk.Box(spacing=12)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+        host = Gtk.Label(label=socket.gethostname(), xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        host.add_css_class("title-2")
+        self.info = Gtk.Label(xalign=0, wrap=True)
+        self.info.add_css_class("dim-label")
+        text.append(host)
+        text.append(self.info)
+        hero.append(text)
+        saved = load_settings().get("range")
+        self.range = saved if saved in GRAPH_RANGES else 60
+        ranges = Gtk.Box(valign=Gtk.Align.CENTER, tooltip_text="How far back the graphs go")
+        ranges.add_css_class("linked")
+        first = None
+        for seconds, label in GRAPH_RANGES.items():
+            button = Gtk.ToggleButton(label=label, active=seconds == self.range)
+            button.set_group(first)
+            first = first or button
+            button.connect("toggled", self._on_range, seconds)
+            ranges.append(button)
+        hero.append(ranges)
+        root.append(hero)
+
+        # --- processor: its use over time, then each core's now
+        self.cpu = ResourceCard("Processor", "computer-symbolic")
+        self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                                      max_children_per_line=8, min_children_per_line=4,
+                                      column_spacing=10, row_spacing=6, homogeneous=True)
+        self.cpu.details.append(self.cores_flow)
+        self.core_bars = []
+        root.append(self.cpu)
+
+        # --- memory, with swap under it
+        self.mem = ResourceCard("Memory", "media-flash-symbolic")
+        self.swap = InfoRow(bar=True)
+        self.mem.details.append(self.swap)
+        root.append(self.mem)
+
+        # --- network: received and sent
+        self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2)
+        self.net.sub.set_label("Received ↓ and sent ↑")
+        root.append(self.net)
+
+        # --- disk space
+        (disk, self.disk_val, self.disk_bar, self.disk_sub) = stat_card(DISK_TITLE, "drive-harddisk-symbolic")
+        root.append(disk)
+
+        # --- small facts: temperature, battery
+        facts = Adw.PreferencesGroup(title="Right now")
+        facts.add_css_class("glass-list")
+        self.temp_row = Adw.ActionRow(title="CPU temperature", subtitle="—")
+        self.temp_row.add_prefix(Gtk.Image.new_from_icon_name("weather-clear-symbolic"))
+        facts.add(self.temp_row)
+        self.batt_row = None
+        if read_battery():
+            self.batt_row = Adw.ActionRow(title="Battery", subtitle="—")
+            self.batt_row.add_prefix(Gtk.Image.new_from_icon_name("battery-symbolic"))
+            facts.add(self.batt_row)
+        root.append(facts)
+
+        # --- top processes
+        # an app's share of the whole processor, as on the Processor card; the tools people compare with
+        # count 100% for each core instead, so one app can show 8 times as much there on 8 cores
+        self.proc_group = Adw.PreferencesGroup(
+            title="Busiest apps",
+            description="Sorted by processor use. 100% is the whole processor, where "
+                        f"{'Activity Monitor' if IS_MAC else 'top'} counts 100% for each core.")
+        self.proc_group.add_css_class("glass-list")
+        self.proc_rows = []
+        for _ in range(8):
+            row = Adw.ActionRow(title="—")
+            val = Gtk.Label()
+            val.add_css_class("numeric")
+            row.add_suffix(val)
+            self.proc_group.add(row)
+            self.proc_rows.append((row, val))
+        root.append(self.proc_group)
+
+    def _on_range(self, button, seconds):
+        if button.get_active() and seconds != self.range:
+            self.range = seconds
+            save_setting("range", seconds)
+            self._show_graphs()
+
+    def _show_graphs(self):
+        if not self.history:
+            return
+        n = self.range
+        points = 60 if n <= 60 else 120
+
+        def recent(key, peak):
+            return squeeze(list(itertools.islice(self.history[key], HISTORY - n, HISTORY)), points, peak)
+
+        self.cpu.show_graph([recent("cpu", False)])
+        self.mem.show_graph([recent("mem", False)])
+        down, up = recent("net_in", True), recent("net_out", True)
+        top = graph_top(max((v for v in down + up if v is not None), default=0))
+        self.net.show_graph([down, up], top, human_bytes(top, True))
+
+    def show(self, s, history):
+        self.history = history
+        self.info.set_label(f"{self.os_name}  ·  up {s['uptime']}")
+
+        # Processor
+        cores = s["cores"]
+        self.cpu.values[0].set_label(f"{s['cpu']:.0f}%")
+        self.cpu.sub.set_label(f"{len(cores)} threads · {self.cpu_model}")
+        if len(self.core_bars) != len(cores):
+            while self.cores_flow.get_first_child():
+                self.cores_flow.remove(self.cores_flow.get_first_child())
+            self.core_bars = []
+            for i in range(len(cores)):
+                b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                label = Gtk.Label(label=f"Core {i + 1}", xalign=0)
+                label.add_css_class("core-label")
+                label.add_css_class("dim-label")
+                bar = Gtk.LevelBar(min_value=0, max_value=1)
+                bar.add_offset_value("low", 0.6)
+                bar.add_offset_value("high", 0.85)
+                bar.add_offset_value("full", 1.0)
+                b.append(label)
+                b.append(bar)
+                self.cores_flow.append(b)
+                self.core_bars.append(bar)
+        for bar, u in zip(self.core_bars, cores):
+            bar.set_value(u / 100)
+
+        # Memory and swap
+        self.mem.values[0].set_label(f"{s['mem']:.0f}%")
+        self.mem.sub.set_label(f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} in use")
+        if s["swap_total"]:
+            self.swap.set("Swap", f"{human_bytes(s['swap_used'])} of {human_bytes(s['swap_total'])} in use",
+                          f"{100 * s['swap_used'] / s['swap_total']:.0f}%", s["swap_used"] / s["swap_total"])
+        else:
+            self.swap.set("Swap", "Off: no swap configured", "", 0)
+
+        # Network
+        self.net.values[0].set_label(f"↓ {human_bytes(s['net_in'], True)}")
+        self.net.values[1].set_label(f"↑ {human_bytes(s['net_out'], True)}")
+
+        # Disk space
+        du = s["space"]
+        if du:
+            self.disk_val.set_label(f"{du.used / du.total * 100:.0f}%")
+            self.disk_bar.set_value(du.used / du.total)
+            self.disk_sub.set_label(
+                f"{human_bytes(du.free, base=DISK_UNIT)} free of {human_bytes(du.total, base=DISK_UNIT)}")
+
+        # Temperature and battery
+        t = s["temp"]
+        if t is None:
+            self.temp_row.set_subtitle("Not available on this machine")
+        else:
+            mood = "cool" if t < 60 else "warm" if t < 80 else "hot!"
+            self.temp_row.set_subtitle(f"{t:.0f} °C — {mood}")
+        if self.batt_row and s["battery"]:
+            self.batt_row.set_subtitle(f"{s['battery'][0]}% · {s['battery'][1]}")
+
+        # Busiest apps
+        top = s["apps"][:len(self.proc_rows)]
+        for (row, lbl), item in zip(self.proc_rows, top + [None] * len(self.proc_rows)):
+            if item is None:
+                row.set_title("—")
+                row.set_subtitle("")
+                lbl.set_label("")
+                continue
+            name, (cpu, rss) = item
+            row.set_title(GLib.markup_escape_text(name))
+            row.set_subtitle(f"{human_bytes(rss)} memory")
+            lbl.set_label(f"{cpu:.1f}%")
+
+        self._show_graphs()
+
+
 class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Pulse")
@@ -2113,13 +2531,8 @@ class PulseWindow(Adw.ApplicationWindow):
         header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
         toolbar.add_top_bar(header)
 
-        scroller = Gtk.ScrolledWindow(vexpand=True)
-        clamp = Adw.Clamp(maximum_size=900)
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
-                       margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
-        clamp.set_child(root)
-        scroller.set_child(clamp)
-        self.stack.add_titled_with_icon(scroller, "live", "Live", "power-profile-performance-symbolic")
+        self.live = LivePage()
+        self.stack.add_titled_with_icon(self.live, "live", "Live", "power-profile-performance-symbolic")
         # the zoom scales the pages but not the header bar, as a web browser does
         self.zoom_layout = ZoomLayout(self.zoom)
         toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
@@ -2134,101 +2547,7 @@ class PulseWindow(Adw.ApplicationWindow):
             self.add_action(action)
         self._show_zoom()
 
-        # --- hero line: hostname / os / uptime
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        host = Gtk.Label(label=socket.gethostname(), xalign=0)
-        host.add_css_class("title-2")
-        self.info = Gtk.Label(xalign=0)
-        self.info.add_css_class("dim-label")
-        hero.append(host)
-        hero.append(self.info)
-        root.append(hero)
-        self.os_name = read_os_name()
-
-        # --- stat cards grid
-        grid = Gtk.Grid(column_spacing=14, row_spacing=14, column_homogeneous=True)
-        (c1, self.cpu_val, self.cpu_bar, self.cpu_sub) = stat_card("Processor", "computer-symbolic")
-        (c2, self.mem_val, self.mem_bar, self.mem_sub) = stat_card("Memory", "media-flash-symbolic")
-        (c3, self.disk_val, self.disk_bar, self.disk_sub) = stat_card(DISK_TITLE, "drive-harddisk-symbolic")
-        (c4, self.swap_val, self.swap_bar, self.swap_sub) = stat_card("Swap", "view-refresh-symbolic")
-        grid.attach(c1, 0, 0, 1, 1)
-        grid.attach(c2, 1, 0, 1, 1)
-        grid.attach(c3, 0, 1, 1, 1)
-        grid.attach(c4, 1, 1, 1, 1)
-        root.append(grid)
-
-        # --- CPU history graph + per-core bars
-        graph_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        graph_box.add_css_class("card")
-        graph_box.add_css_class("glass")
-        graph_box.add_css_class("big-section")
-        gtitle = Gtk.Label(label="CPU usage — last 60 seconds", xalign=0)
-        gtitle.add_css_class("heading")
-        graph_box.append(gtitle)
-        self.graph = CpuGraph()
-        graph_box.append(self.graph)
-        self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
-                                      max_children_per_line=8, min_children_per_line=4,
-                                      column_spacing=10, row_spacing=6, homogeneous=True)
-        graph_box.append(self.cores_flow)
-        root.append(graph_box)
-
-        # --- small facts row: network / temperature / battery
-        facts = Adw.PreferencesGroup(title="Right now")
-        facts.add_css_class("glass-list")
-        self.net_row = Adw.ActionRow(title="Network", subtitle="—")
-        self.net_row.add_prefix(Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
-        self.temp_row = Adw.ActionRow(title="CPU temperature", subtitle="—")
-        self.temp_row.add_prefix(Gtk.Image.new_from_icon_name("weather-clear-symbolic"))
-        facts.add(self.net_row)
-        facts.add(self.temp_row)
-        self.batt_row = None
-        if read_battery():
-            self.batt_row = Adw.ActionRow(title="Battery", subtitle="—")
-            self.batt_row.add_prefix(Gtk.Image.new_from_icon_name("battery-symbolic"))
-            facts.add(self.batt_row)
-        root.append(facts)
-
-        # --- top processes
-        # an app's share of the whole processor, as on the Processor card; the tools people compare with
-        # count 100% for each core instead, so one app can show 8 times as much there on 8 cores
-        self.proc_group = Adw.PreferencesGroup(
-            title="Busiest apps",
-            description="Sorted by processor use. 100% is the whole processor, where "
-                        f"{'Activity Monitor' if IS_MAC else 'top'} counts 100% for each core.")
-        self.proc_group.add_css_class("glass-list")
-        self.proc_rows = []
-        for _ in range(8):
-            row = Adw.ActionRow(title="—")
-            val = Gtk.Label()
-            val.add_css_class("numeric")
-            row.add_suffix(val)
-            self.proc_group.add(row)
-            self.proc_rows.append((row, val))
-        root.append(self.proc_group)
-
-        # --- state
-        self.prev_cpu = read_cpu_times()
-        self.prev_net = read_net_bytes()
-        self.prev_procs = read_processes()
-        self.prev_time = time.monotonic()
-        self.core_bars = []
-        for i in range(len(self.prev_cpu) - 1):
-            b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            l = Gtk.Label(label=f"Core {i + 1}", xalign=0)
-            l.add_css_class("core-label")
-            l.add_css_class("dim-label")
-            bar = Gtk.LevelBar(min_value=0, max_value=1)
-            bar.add_offset_value("low", 0.6)
-            bar.add_offset_value("high", 0.85)
-            bar.add_offset_value("full", 1.0)
-            b.append(l)
-            b.append(bar)
-            self.cores_flow.append(b)
-            self.core_bars.append(bar)
-        self.cpu_model = read_cpu_model()
-        self.ncores = len(self.core_bars)
-
+        self.sampler = Sampler()
         self.paused = False
         # No update right away: the readings above are only milliseconds old, which would make the
         # first CPU, network and process numbers wrong. The timer's first update comes a full interval later.
@@ -2257,111 +2576,12 @@ class PulseWindow(Adw.ApplicationWindow):
 
     def _tick(self):
         try:
-            if self.paused:
-                now = time.monotonic()
-                self.prev_cpu = read_cpu_times()
-                self.prev_net = read_net_bytes()
-                self.prev_procs = read_processes()
-                self.prev_time = now
-            else:
-                self._update()
+            sample = self.sampler.read()
+            if not self.paused:
+                self.live.show(sample, self.sampler.history)
         except Exception as e:  # never let one bad read kill the timer
             print("Pulse update error:", e)
         return True
-
-    def _update(self):
-        now = time.monotonic()
-        dt = max(now - self.prev_time, 1e-3)
-
-        # CPU
-        cur = read_cpu_times()
-        usages = []
-        for (pi, pt), (ci, ct) in zip(self.prev_cpu, cur):
-            total = ct - pt
-            usages.append(0.0 if total <= 0 else 100 * (1 - (ci - pi) / total))
-        self.prev_cpu = cur
-        overall = usages[0]
-        self.cpu_val.set_label(f"{overall:.0f}%")
-        self.cpu_bar.set_value(overall / 100)
-        self.cpu_sub.set_label(f"{self.ncores} threads · {self.cpu_model}")
-        self.cpu_sub.set_ellipsize(3)  # Pango.EllipsizeMode.END
-        self.graph.push(overall)
-        for bar, u in zip(self.core_bars, usages[1:]):
-            bar.set_value(u / 100)
-
-        # Memory
-        mi = read_meminfo()
-        total = mi.get("MemTotal", 1)
-        used = total - mi.get("MemAvailable", 0)
-        self.mem_val.set_label(f"{used / total * 100:.0f}%")
-        self.mem_bar.set_value(used / total)
-        self.mem_sub.set_label(f"{human_bytes(used)} of {human_bytes(total)} in use")
-
-        stot = mi.get("SwapTotal", 0)
-        sused = stot - mi.get("SwapFree", 0)
-        if stot:
-            self.swap_val.set_label(f"{sused / stot * 100:.0f}%")
-            self.swap_bar.set_value(sused / stot)
-            self.swap_sub.set_label(f"{human_bytes(sused)} of {human_bytes(stot)}")
-        else:
-            self.swap_val.set_label("Off")
-            self.swap_bar.set_value(0)
-            self.swap_sub.set_label("No swap configured")
-
-        # Disk
-        du = shutil.disk_usage(DISK_PATH)
-        self.disk_val.set_label(f"{du.used / du.total * 100:.0f}%")
-        self.disk_bar.set_value(du.used / du.total)
-        self.disk_sub.set_label(
-            f"{human_bytes(du.free, base=DISK_UNIT)} free of {human_bytes(du.total, base=DISK_UNIT)}")
-
-        # Network
-        rx, tx = read_net_bytes()
-        prx, ptx = self.prev_net
-        self.prev_net = (rx, tx)
-        self.net_row.set_subtitle(
-            f"↓ {human_bytes(max(rx - prx, 0) / dt, True)}    ↑ {human_bytes(max(tx - ptx, 0) / dt, True)}")
-
-        # Temperature
-        t = read_cpu_temp()
-        if t is None:
-            self.temp_row.set_subtitle("Not available on this machine")
-        else:
-            mood = "cool" if t < 60 else "warm" if t < 80 else "hot!"
-            self.temp_row.set_subtitle(f"{t:.0f} °C — {mood}")
-
-        # Battery
-        if self.batt_row:
-            b = read_battery()
-            if b:
-                self.batt_row.set_subtitle(f"{b[0]}% · {b[1]}")
-
-        # Hero
-        self.info.set_label(f"{self.os_name}  ·  up {read_uptime()}")
-
-        # Processes (CPU% since last tick, grouped by app name)
-        procs = read_processes()
-        by_name = {}
-        for pid, (name, ticks, rss) in procs.items():
-            prev = self.prev_procs.get(pid)
-            delta = ticks - prev[1] if prev and prev[0] == name else 0
-            cpu = 100 * (delta / CLK) / dt / max(self.ncores, 1)
-            c, m = by_name.get(name, (0.0, 0))
-            by_name[name] = (c + cpu, m + rss)
-        self.prev_procs = procs
-        top = sorted(by_name.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)
-        for (row, lbl), item in zip(self.proc_rows, top + [None] * len(self.proc_rows)):
-            if item is None:
-                row.set_title("—")
-                row.set_subtitle("")
-                lbl.set_label("")
-                continue
-            name, (cpu, rss) = item
-            row.set_title(GLib.markup_escape_text(name))
-            row.set_subtitle(f"{human_bytes(rss)} memory")
-            lbl.set_label(f"{cpu:.1f}%")
-
-        self.prev_time = now
 
     def _default_size(self):
         """820 x 720, or bigger when zoomed in, so the pages keep their layout, up to most of the screen."""
