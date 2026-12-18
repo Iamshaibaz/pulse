@@ -43,7 +43,7 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Gtk, Adw, GLib, GObject, Gdk, Gio, Gsk, Pango  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
-VERSION = "1.3.0"  # install.sh reads it from here for the Mac app
+VERSION = "1.4.0"  # install.sh reads it from here for the Mac app
 REFRESH_MS = 1000
 HISTORY = 3600  # seconds of readings kept for the graphs: an hour
 GRAPH_RANGES = {60: "1 min", 600: "10 min", 3600: "1 hour"}  # what the graphs can show, in seconds
@@ -2857,15 +2857,42 @@ class HistoryGraph(Gtk.DrawingArea):
             cr.curve_to(x0 + t, y0 + m[i] * t, x1 - t, y1 - m[i + 1] * t, x1, y1)
 
 
+class SteadyLabel(Gtk.Label):
+    """A label for a number that changes every second. It keeps the widest it has been, so the things
+    beside it don't shift each time the number gains or loses a digit. Given widest, a value as wide as
+    the number usually gets, it has that room from the start."""
+
+    def __init__(self, widest=None, **kwargs):
+        super().__init__(**kwargs)
+        self.widest = widest
+
+    def set_label(self, text):
+        super().set_label(text)
+        width = self.get_layout().get_pixel_size()[0]
+        if self.widest and self.get_root():  # in the window, so in the font it shows in
+            width = max(width, self.create_pango_layout(self.widest).get_pixel_size()[0])
+            self.widest = None
+        if width > self.get_size_request()[0]:
+            self.set_size_request(width, -1)
+
+
+def open_graphs():
+    """The cards whose graphs are open, by key. They start folded, to keep the page short."""
+    keys = load_settings().get("open_graphs")
+    return keys if isinstance(keys, list) else []
+
+
 class ResourceCard(Gtk.Box):
     """A glass card for one part of the computer: its icon and name with the reading now, a line under
     them, a graph of the reading over time, then details. With two readings in the graph (such as in and
-    out), each value at the top gets its line's coloured dot."""
+    out), each value at the top gets its line's coloured dot. The graph starts folded away; a button
+    opens it, and the card remembers that by its key."""
 
-    def __init__(self, title, icon, values=1, graph=True):
+    def __init__(self, title, icon, values=1, graph=True, key=None, widest=("100%",)):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         for cls in ("card", "glass", "big-section"):
             self.add_css_class(cls)
+        self.key = key
         head = Gtk.Box(spacing=8)
         img = Gtk.Image.new_from_icon_name(icon)
         img.add_css_class("dim-label")
@@ -2879,7 +2906,8 @@ class ResourceCard(Gtk.Box):
                 dot = Gtk.Label(label="●", margin_start=6)
                 dot.add_css_class(f"series-{'ab'[i]}")
                 head.append(dot)
-            value = Gtk.Label(label="—")
+            # one number stays at the right edge; two stay each beside its dot
+            value = SteadyLabel(label="—", xalign=1 if values == 1 else 0, widest=widest[i])
             value.add_css_class("title-2" if values == 1 else "title-4")
             value.add_css_class("numeric")
             head.append(value)
@@ -2892,10 +2920,38 @@ class ResourceCard(Gtk.Box):
         self.scale.add_css_class("dim-label")
         overlay = Gtk.Overlay(child=self.graph, margin_top=4)
         overlay.add_overlay(self.scale)
-        overlay.set_visible(graph)
+        shown = graph and key in open_graphs()
+        self.graph_area = Gtk.Revealer(child=overlay, reveal_child=shown, visible=shown,
+                                       transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.graph_area.connect("notify::child-revealed", self._on_folded)
+        if graph:
+            self.fold_btn = Gtk.Button(valign=Gtk.Align.CENTER)
+            self.fold_btn.add_css_class("flat")
+            self.fold_btn.add_css_class("fold")
+            self.fold_btn.connect("clicked", self._on_fold)
+            head.append(self.fold_btn)
+            self._show_fold(shown)
+        else:  # the room of the button, so this card's number lines up with the others'
+            head.append(Gtk.Box(css_classes=["fold"]))
         self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
-        for w in (head, self.sub, overlay, self.details):
+        for w in (head, self.sub, self.graph_area, self.details):
             self.append(w)
+
+    def _on_fold(self, _button):
+        shown = not self.graph_area.get_reveal_child()
+        self.graph_area.set_visible(True)
+        self.graph_area.set_reveal_child(shown)
+        self._show_fold(shown)
+        others = [key for key in open_graphs() if key != self.key]
+        save_setting("open_graphs", others + [self.key] if shown else others)
+
+    def _on_folded(self, area, _pspec):
+        if not area.get_reveal_child() and not area.get_child_revealed():
+            area.set_visible(False)  # folded: it leaves no gap behind
+
+    def _show_fold(self, shown):
+        self.fold_btn.set_icon_name("pan-down-symbolic" if shown else "pan-end-symbolic")
+        self.fold_btn.set_tooltip_text("Hide the graph" if shown else "Show the graph")
 
     def show_graph(self, series, top=100.0, scale=None):
         self.graph.show(series, top)
@@ -2917,7 +2973,7 @@ class InfoRow(Gtk.Box):
         self.note.add_css_class("dim-label")
         text.append(self.title)
         text.append(self.note)
-        self.value = Gtk.Label(xalign=1, valign=Gtk.Align.CENTER, justify=Gtk.Justification.RIGHT)
+        self.value = SteadyLabel(xalign=1, valign=Gtk.Align.CENTER, justify=Gtk.Justification.RIGHT)
         self.value.add_css_class("numeric")
         line.append(text)
         line.append(self.value)
@@ -2964,7 +3020,7 @@ class Facts(Gtk.FlowBox):
                                     label=f'<span foreground="{colour}">●</span> {text}' if colour else text)
                 caption.add_css_class("caption")
                 caption.add_css_class("dim-label")
-                value = Gtk.Label(xalign=0)
+                value = SteadyLabel(xalign=0)
                 value.add_css_class("numeric")
                 box.append(caption)
                 box.append(value)
@@ -3107,6 +3163,9 @@ window.pulse.dark {
 .pulse columnview.apps-table > header { border-bottom: 1px solid rgba(52, 40, 130, 0.10); }
 .pulse.dark columnview.apps-table > header { border-bottom-color: rgba(255, 255, 255, 0.10); }
 .pulse columnview.apps-table > listview > row { padding-top: 2px; padding-bottom: 2px; }
+/* the button that folds a card's graph away */
+.pulse button.fold, .pulse box.fold { min-width: 26px; min-height: 26px; padding: 0; }
+
 /* the record button: red while recording */
 .pulse button.record-btn:checked { color: #ff4f5e; }
 
@@ -3740,7 +3799,7 @@ class LivePage(Gtk.ScrolledWindow):
         root.append(hero)
 
         # --- processor: its use over time, where the time goes, then each core's use now
-        self.cpu = ResourceCard("Processor", "computer-symbolic")
+        self.cpu = ResourceCard("Processor", "computer-symbolic", key="cpu")
         self.cpu_facts = Facts()
         self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
                                       max_children_per_line=8, min_children_per_line=4,
@@ -3756,7 +3815,7 @@ class LivePage(Gtk.ScrolledWindow):
         root.append(self.cpu)
 
         # --- memory: what it holds and how short it is, with swap under it
-        self.mem = ResourceCard("Memory", "media-flash-symbolic")
+        self.mem = ResourceCard("Memory", "media-flash-symbolic", key="mem")
         self.mem_bar = StackBar()
         self.mem_facts = Facts()
         self.swap = InfoRow(bar=True)
@@ -3767,7 +3826,7 @@ class LivePage(Gtk.ScrolledWindow):
         root.append(self.mem)
 
         # --- graphics: where a GPU tells how busy it is
-        self.gpu = ResourceCard("Graphics", "video-display-symbolic")
+        self.gpu = ResourceCard("Graphics", "video-display-symbolic", key="gpu")
         self.gpu_facts = Facts()
         self.gpu_rows = RowList()
         for w in (self.gpu_facts, self.gpu_rows):
@@ -3776,7 +3835,8 @@ class LivePage(Gtk.ScrolledWindow):
         root.append(self.gpu)
 
         # --- network: received and sent, then each connection
-        self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2)
+        self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2, key="net",
+                                widest=("↓ 999.9 MB/s", "↑ 999.9 MB/s"))
         self.net.sub.set_label("Received ↓ and sent ↑")
         self.net_facts = Facts()
         self.net_rows = RowList()
@@ -3785,7 +3845,8 @@ class LivePage(Gtk.ScrolledWindow):
         root.append(self.net)
 
         # --- disks: how fast they read and write, each disk, then each volume's space
-        self.disk = ResourceCard("Disks", "drive-harddisk-symbolic", values=2)
+        self.disk = ResourceCard("Disks", "drive-harddisk-symbolic", values=2, key="disk",
+                                 widest=("R 999.9 MB/s", "W 999.9 MB/s"))
         self.disk_rows = RowList()
         space = Gtk.Label(label="Space", xalign=0, margin_top=6)
         space.add_css_class("heading")
@@ -3795,14 +3856,14 @@ class LivePage(Gtk.ScrolledWindow):
         root.append(self.disk)
 
         # --- battery: its charge over time, and how it is doing
-        self.battery = ResourceCard("Battery", "battery-symbolic")
+        self.battery = ResourceCard("Battery", "battery-symbolic", key="battery")
         self.battery_facts = Facts()
         self.battery.details.append(self.battery_facts)
         self.battery.set_visible(False)
         root.append(self.battery)
 
         # --- sensors: temperatures, fans and power draw
-        self.sensors = ResourceCard("Sensors", "pulse-temperature-symbolic", graph=False)
+        self.sensors = ResourceCard("Sensors", "pulse-temperature-symbolic", graph=False, widest=("100 °C",))
         self.sensor_rows = RowList()
         self.sensors.details.append(self.sensor_rows)
         self.sensors.set_visible(False)

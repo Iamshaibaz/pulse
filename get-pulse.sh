@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs Pulse on Linux or macOS in one step: GTK 4, libadwaita and PyGObject from your distribution
-# (Ubuntu/Debian, Fedora, Arch, openSUSE) or from Homebrew on macOS, then Pulse itself, in your app menu.
+# (Ubuntu/Debian, Fedora, Arch, openSUSE) or from Homebrew on macOS, installing Homebrew too if it's
+# missing, then Pulse itself, in your app menu.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh | bash
 #
@@ -21,17 +22,6 @@ as_root() {
   else die "this step needs administrator rights, and sudo isn't available. Run it as root."; fi
 }
 
-# Ask a yes/no question on the terminal, even when this script is piped into bash.
-confirm() {
-  [ "$YES" = true ] && return 0
-  if ! { : </dev/tty; } 2>/dev/null; then
-    die "no terminal to ask on. Run again with --yes (… | bash -s -- --yes) to go ahead without asking."
-  fi
-  local answer
-  read -r -p "$1 [Y/n] " answer </dev/tty
-  case "$answer" in [nN]*) return 1 ;; *) return 0 ;; esac
-}
-
 fetch() {  # fetch URL FILE
   if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
@@ -40,15 +30,15 @@ fetch() {  # fetch URL FILE
 
 usage() {
   cat <<EOF
-Installs Pulse: GTK 4 and libadwaita from your Linux distribution, or from Homebrew on macOS, then Pulse itself.
+Installs Pulse, with the GTK 4, libadwaita and PyGObject it needs: from your Linux distribution, or on
+macOS from Homebrew, which it installs too if you don't have it.
 
   curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash
 
 Options (when piping, put them after "bash -s --", e.g. "| bash -s -- --system"):
   --system      Linux only: install for every user on this computer, in /usr/local (asks for your password)
   --uninstall   remove Pulse (add --system if it was installed that way)
-  --yes         don't ask before installing packages
-  --no-deps     don't install packages; only check they are there
+  --no-deps     don't install packages or Homebrew; only check they are there
   --ref NAME    install this tag, branch or commit instead of the latest release
 EOF
 }
@@ -94,18 +84,67 @@ install_packages() {
   esac
   step "Installing GTK 4, libadwaita and PyGObject on $pretty"
   say "Packages: $PKGS"
-  confirm "Install them now? This uses $( [ "$MAC" = true ] && echo Homebrew || echo "your package manager and may ask for your password")." \
-    || die "stopped. Install the packages yourself, then run this again with --no-deps."
+  if [ "$MAC" = false ] && [ "$(id -u)" -ne 0 ]; then
+    say "Your package manager needs administrator rights for this, so sudo may ask for your password."
+  fi
   # shellcheck disable=SC2086  # the package list is meant to split into words
   case "$family" in
-    debian) as_root env DEBIAN_FRONTEND=noninteractive apt-get update -q
+    debian) as_root env DEBIAN_FRONTEND=noninteractive apt-get update -q &&
             as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PKGS ;;
     fedora) as_root dnf install -y -q $PKGS ;;
     arch)   as_root pacman -S --needed --noconfirm $PKGS \
               || die "pacman couldn't install the packages. If it says a package wasn't found, run 'sudo pacman -Syu' first." ;;
     brew)   brew install $PKGS </dev/null ;;
     suse)   as_root zypper --non-interactive --quiet install --no-recommends $PKGS ;;
+  esac || die "the packages couldn't be installed (see the message above).
+Install them yourself, then run this again with --no-deps."
+}
+
+# Homebrew's brew command: on your PATH, or where Homebrew's installer puts it. On Apple silicon that is
+# /opt/homebrew/bin, which is only on your PATH once your shell's profile adds it, so add it here.
+find_brew() {
+  command -v brew >/dev/null 2>&1 && return 0
+  local brew
+  for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [ -x "$brew" ] || continue
+    eval "$("$brew" shellenv)"
+    return 0
+  done
+  return 1
+}
+
+# Homebrew, with its own installer. It goes in /opt/homebrew (or /usr/local on an Intel Mac), so it needs
+# an administrator's password. Piped into bash, Homebrew's installer doesn't ask for one: it uses sudo
+# only if you have just typed your password, so this asks for it first.
+install_homebrew() {
+  [ "$(id -u)" -ne 0 ] || die "run this as yourself, not as root: Homebrew doesn't install as root."
+  case " $(id -Gn) " in
+    *" admin "*) ;;
+    *) die "Pulse gets GTK from Homebrew, and installing Homebrew takes an administrator account, which $(id -un) isn't.
+Ask an administrator of this Mac to install Homebrew from https://brew.sh, then run this again." ;;
   esac
+  { : </dev/tty; } 2>/dev/null || die "Pulse gets GTK from Homebrew, which isn't installed. Installing it needs your password,
+and there's no terminal to ask on. Run this in Terminal, or install Homebrew from https://brew.sh first."
+
+  step "Installing Homebrew, which Pulse gets GTK 4 and libadwaita from"
+  local installer keep status=0
+  installer="$(curl -fsSL --retry 2 https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
+    || die "couldn't download Homebrew's installer. Check your connection and try again."
+  say "Homebrew needs your password, as an administrator of this Mac. On a Mac without Apple's"
+  say "command line tools it fetches them too, which can take several minutes."
+  sudo -v || die "sudo didn't accept the password, so nothing was installed."
+  # Keep the password fresh while it installs: sudo forgets it after 5 minutes, and fetching the
+  # command line tools can take longer. This stops with the installer, or with this script.
+  ( while sleep 50 && kill -0 "$$" 2>/dev/null; do sudo -n -v 2>/dev/null || exit 0; done ) &
+  keep=$!
+  NONINTERACTIVE=1 /bin/bash -c "$installer" </dev/tty || status=$?
+  kill "$keep" 2>/dev/null || true
+  wait "$keep" 2>/dev/null || true  # without this, bash reports the stopped loop as "Terminated"
+  sudo -k  # forget the password again: nothing else here needs it
+  [ "$status" -eq 0 ] || die "Homebrew's installer stopped (see its message above). Install Homebrew from
+https://brew.sh, then run this again."
+  find_brew || die "Homebrew's installer finished, but brew isn't in /opt/homebrew or /usr/local."
+  BREW_NEW=true
 }
 
 # A Python that can load GTK 4, libadwaita and cairo (which draws the graph), printed with its GTK and libadwaita versions.
@@ -151,12 +190,12 @@ or install the newest code instead with --ref main (… | bash -s -- --ref main)
 
 # ------------------------------------------------------------------ main
 main() {
-  SYSTEM=false UNINSTALL=false YES=false DEPS=true REF=""
+  SYSTEM=false UNINSTALL=false DEPS=true REF="" BREW_NEW=false
   while [ $# -gt 0 ]; do
     case "$1" in
       --system) SYSTEM=true ;;
       --uninstall) UNINSTALL=true ;;
-      --yes|-y) YES=true ;;
+      --yes|-y) ;;  # it used to ask before installing packages; it doesn't now, but older instructions pass this
       --no-deps) DEPS=false ;;
       --ref) [ $# -ge 2 ] || die "--ref needs a tag, branch or commit"; REF="$2"; shift ;;
       --help|-h) usage; exit 0 ;;
@@ -169,12 +208,7 @@ main() {
     Linux) MAC=false SYSTEM_PYTHON=/usr/bin/python3 ;;
     Darwin)
       MAC=true
-      [ "$SYSTEM" = false ] || die "--system is for Linux. On macOS, each user runs this installer once."
-      if [ "$UNINSTALL" = false ] && ! command -v brew >/dev/null 2>&1; then
-        die "on macOS, Pulse gets GTK from Homebrew. Install Homebrew from https://brew.sh, then run this again."
-      fi
-      # the Python that Homebrew's PyGObject is made for, and the one install.sh puts in Pulse.app
-      SYSTEM_PYTHON="$(brew --prefix 2>/dev/null || true)/bin/python3" ;;
+      [ "$SYSTEM" = false ] || die "--system is for Linux. On macOS, each user runs this installer once." ;;
     *) die "Pulse runs on Linux and macOS only." ;;
   esac
 
@@ -202,7 +236,16 @@ main() {
     exit 0
   fi
 
-  # 1. GTK 4, libadwaita and PyGObject
+  # 1. GTK 4, libadwaita and PyGObject, which on macOS come from Homebrew
+  if [ "$MAC" = true ]; then
+    if ! find_brew; then
+      [ "$DEPS" = true ] || die "on macOS, Pulse gets GTK from Homebrew, which isn't installed.
+Run this again without --no-deps to install it too, or install it from https://brew.sh."
+      install_homebrew
+    fi
+    # the Python that Homebrew's PyGObject is made for, and the one install.sh puts in Pulse.app
+    SYSTEM_PYTHON="$(brew --prefix)/bin/python3"
+  fi
   local found
   if ! found="$(find_python)"; then
     [ "$DEPS" = true ] || die "GTK 4, libadwaita or PyGObject is missing. Install them, or run again without --no-deps."
@@ -242,6 +285,10 @@ On an older system you can use Homebrew on Linux instead: brew install Iamshaiba
     install -m 755 "$TMP/src/install.sh" "$SHARE/install.sh"
     "$SHARE/install.sh"  # makes ~/Applications/Pulse.app
     say "Or start it with: open ~/Applications/Pulse.app"
+    if [ "$BREW_NEW" = true ]; then
+      say "Homebrew is installed too. Pulse doesn't need it on your PATH, but to use the brew command"
+      say "yourself, follow the \"Next steps\" Homebrew showed above."
+    fi
     say "To remove it later: curl -fsSL https://raw.githubusercontent.com/$REPO/main/get-pulse.sh | bash -s -- --uninstall"
     exit 0
   fi

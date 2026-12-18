@@ -9,8 +9,8 @@
 It shows what each part of your computer is doing, which apps are using it, and what it is made of.</p>
 
 <p align="center">
-  <img src="docs/macos-dark.png" alt="Pulse's Live page on macOS in dark mode: the Processor and Memory cards" width="49%">
-  <img src="docs/macos-light.png" alt="Pulse's Live page on macOS in light mode: the Network, Disk and Sensors cards" width="49%">
+  <img src="docs/macos-dark.png" alt="Pulse's Live page on macOS in dark mode: the Processor and Memory cards, with their graphs open" width="49%">
+  <img src="docs/macos-light.png" alt="Pulse's Live page on macOS in light mode: the Graphics, Network, Disk and Sensors cards, with their graphs folded" width="49%">
 </p>
 
 ## Install
@@ -23,8 +23,10 @@ curl -fsSL https://raw.githubusercontent.com/Iamshaibaz/pulse/main/get-pulse.sh 
 
 Then open Pulse from your app menu on Linux, or from Launchpad or Spotlight on macOS.
 
-If GTK 4, libadwaita or PyGObject is missing, the installer asks, then installs it with your package
-manager. On macOS that is [Homebrew](https://brew.sh), which you need to have first.
+That one command is all it takes. The installer also installs what Pulse needs, GTK 4, libadwaita and
+PyGObject, with your package manager, which may ask for your password. On macOS they come from
+[Homebrew](https://brew.sh): if you don't have it, the installer installs it first, which takes an
+administrator's password.
 
 | To | Run |
 | --- | --- |
@@ -42,7 +44,7 @@ manager. On macOS that is [Homebrew](https://brew.sh), which you need to have fi
 | Fedora | 40 or newer |
 | Arch Linux | current |
 | openSUSE | Tumbleweed |
-| macOS | with Homebrew |
+| macOS | any version Homebrew supports |
 
 Other Linux distributions work too if they have libadwaita 1.5 or newer: install the packages below
 yourself, then run the installer with `--no-deps`.
@@ -88,9 +90,9 @@ your zoom.
 
 ### Live
 
-<img src="docs/linux.png" alt="Pulse's Live page on Linux: the Processor, Memory and Network cards" width="46%" align="right">
+<img src="docs/linux.png" alt="Pulse's Live page on Linux: the Processor card with its graph open, then the Memory, Network and Disks cards, folded" width="46%" align="right">
 
-A card for each part of your computer, each with a graph of the last minute, 10 minutes or hour:
+A card for each part of your computer:
 
 - **Processor**: how busy it is and where the time goes (apps, the system, waiting for the disk), the
   load, clock speed and temperature, and each core, with performance and efficiency cores named
@@ -103,6 +105,10 @@ A card for each part of your computer, each with a graph of the last minute, 10 
 - **Disks**: read and write speeds, for each disk, and the free space on every volume
 - **Battery**, on laptops: charge, time left, health, charge cycles and power
 - **Sensors**: temperatures, fans and power draw, and on a Mac, macOS's thermal state
+
+Every card but Sensors has a graph of the last minute, 10 minutes or hour. The graphs start folded, to
+keep the page short: the arrow at the right of a card opens its graph, and Pulse remembers which ones
+you open.
 
 It updates once a second, and you can pause it.
 
