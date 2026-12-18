@@ -18,6 +18,7 @@ import time
 import fcntl
 import ctypes
 import shutil
+import signal
 import socket
 import struct
 import platform
@@ -38,7 +39,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gsk", "4.0")
 gi.require_version("Pango", "1.0")
-from gi.repository import Gtk, Adw, GLib, Gdk, Gio, Gsk, Pango  # noqa: E402
+from gi.repository import Gtk, Adw, GLib, GObject, Gdk, Gio, Gsk, Pango  # noqa: E402
 
 APP_ID = "io.github.pulse.Monitor"
 VERSION = "1.2.0"  # install.sh reads it from here for the Mac app
@@ -491,24 +492,58 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 CLK = os.sysconf("SC_CLK_TCK")
 
 
-def read_processes():
-    """Return dict pid -> (name, cpu_ticks, rss_bytes)."""
+_full_names = {}  # (pid, start time) -> its full name, where the kernel's is cut at 15 characters
+
+
+def _full_name(pid, comm, start):
+    """A process's name in full: /proc/<pid>/stat cuts it at 15 characters ("gnome-shell-cal"), but its
+    command line starts with the whole of it ("gnome-shell-calendar-server")."""
+    if len(comm) < 15:
+        return comm
+    key = (pid, start)
+    if key not in _full_names:
+        base = os.path.basename((_read(f"{PROCFS}/{pid}/cmdline") or "").split("\0")[0])
+        _full_names[key] = base if base.startswith(comm) else comm
+    return _full_names[key]
+
+
+PF_KTHREAD = 0x00200000  # a process's flag: it is one of the kernel's own threads
+
+
+def read_processes(io=False):
+    """Each process: {pid: (name, CPU time in clock ticks, memory in bytes, threads, bytes read from disk,
+    bytes written)}. The disk counts come from /proc/<pid>/io, only when io is asked, and only for the
+    user's own processes (others' say None). The kernel's own threads (kworker/0:1 and a hundred more)
+    are left out, as htop does: they aren't apps, and hold no memory of their own."""
     procs = {}
-    for pid in os.listdir("/proc"):
+    for pid in os.listdir(PROCFS):
         if not pid.isdigit():
             continue
         try:
-            with open(f"/proc/{pid}/stat") as f:
+            with open(f"{PROCFS}/{pid}/stat") as f:
                 data = f.read()
-            # name is in parentheses and may contain spaces
+            # the name is in parentheses and may hold spaces and parentheses itself
             lpar, rpar = data.index("("), data.rindex(")")
-            name = data[lpar + 1:rpar]
             rest = data[rpar + 2:].split()
-            ticks = int(rest[11]) + int(rest[12])  # utime + stime
-            rss = int(rest[21]) * PAGE
-            procs[int(pid)] = (name, ticks, rss)
+            # state ppid … flags(6) … utime(11) stime(12) … num_threads(17) … starttime(19) vsize rss(21)
+            if int(rest[6]) & PF_KTHREAD:
+                continue
+            name = _full_name(int(pid), data[lpar + 1:rpar], rest[19])
+            ticks, threads, rss = int(rest[11]) + int(rest[12]), int(rest[17]), int(rest[21]) * PAGE
         except (OSError, ValueError, IndexError):
             continue
+        read = written = None
+        if io:
+            try:
+                with open(f"{PROCFS}/{pid}/io") as f:
+                    counts = dict(line.split(": ", 1) for line in f.read().splitlines() if ": " in line)
+                read, written = int(counts["read_bytes"]), int(counts["write_bytes"])
+            except (OSError, KeyError, ValueError):
+                pass
+        procs[int(pid)] = (name, ticks, rss, threads, read, written)
+    if len(_full_names) > 2 * len(procs) + 100:  # forget the processes that ended
+        for key in [k for k in _full_names if k[0] not in procs]:
+            del _full_names[key]
     return procs
 
 
@@ -1457,24 +1492,59 @@ def mac_read_cpu_model():
         return "CPU"
 
 
-def mac_read_processes():
-    """Return dict pid -> (name, cpu_ticks, rss_bytes)."""
+class RUsageInfoV2(ctypes.Structure):  # struct rusage_info_v2, <sys/resource.h>
+    _fields_ = [("ri_uuid", U8 * 16)] + [(name, U64) for name in (
+        "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups", "ri_pageins",
+        "ri_wired_size", "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime", "ri_proc_exit_abstime",
+        "ri_child_user_time", "ri_child_system_time", "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups",
+        "ri_child_pageins", "ri_child_elapsed_abstime", "ri_diskio_bytesread", "ri_diskio_byteswritten")]
+
+
+RUSAGE_INFO_V2 = 2
+_mac_names = {}  # pid -> (proc_name's name, the full one)
+
+
+def _mac_full_name(pid, short):
+    """A process's name in full: proc_name cuts it at 32 bytes ("Google Chrome Helper (Aperitif "), but its
+    executable's file is named in full."""
+    cached = _mac_names.get(pid)
+    if cached and cached[0] == short:
+        return cached[1]
+    full = short
+    if len(short.encode()) >= 31:
+        path = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        if _libc.proc_pidpath(pid, path, ctypes.sizeof(path)) > 0:
+            base = os.path.basename(path.value.decode(errors="replace"))
+            full = base if base.startswith(short.rstrip()) else short
+    _mac_names[pid] = (short, full)
+    return full
+
+
+def mac_read_processes(io=False):
+    """Like read_processes. The memory is the footprint, as Activity Monitor's Memory column shows it,
+    and the disk counts come along always. Other users' processes, such as root's daemons, are left out:
+    macOS lets only root read them."""
     n = _libc.proc_listallpids(None, 0)
     pids = (ctypes.c_int * (n + 100))()  # room for processes started meanwhile
     n = _libc.proc_listallpids(pids, ctypes.sizeof(pids))
     info, size = ProcTaskInfo(), ctypes.sizeof(ProcTaskInfo)
+    usage = RUsageInfoV2()
     name = ctypes.create_string_buffer(64)
     procs = {}
     for pid in pids[:max(n, 0)]:
-        # other users' processes (root's daemons, for one) refuse this without admin rights: skip them
         if _libc.proc_pidinfo(pid, PROC_PIDTASKINFO, 0, ctypes.byref(info), size) != size:
             continue
         if _libc.proc_name(pid, name, ctypes.sizeof(name)) <= 0:
             continue
         # CPU times come in the hardware timebase's ticks: to nanoseconds, then to Linux-style clock ticks
         ns = (info.pti_total_user + info.pti_total_system) * 1_000_000_000 // _TB_HZ
-        procs[pid] = (name.value.decode(errors="replace"), ns * CLK // 1_000_000_000,
-                      info.pti_resident_size)
+        memory, read, written = info.pti_resident_size, None, None
+        if _libc.proc_pid_rusage(pid, RUSAGE_INFO_V2, ctypes.byref(usage)) == 0:
+            memory, read, written = usage.ri_phys_footprint, usage.ri_diskio_bytesread, usage.ri_diskio_byteswritten
+        procs[pid] = (_mac_full_name(pid, name.value.decode(errors="replace")), ns * CLK // 1_000_000_000,
+                      memory, info.pti_threadnum, read, written)
+    for pid in [p for p in _mac_names if p not in procs]:
+        del _mac_names[pid]
     return procs
 
 
@@ -1495,6 +1565,8 @@ if IS_MAC:
     _libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
                                    ctypes.c_int]
     _libc.proc_name.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     _HOST = _libc.mach_host_self()  # asked once: each call takes another reference on the port
     _TASK = ctypes.c_uint.in_dll(_libc, "mach_task_self_").value
     _VM_PAGE = ctypes.c_size_t.in_dll(_libc, "vm_kernel_page_size").value  # 16 KB on Apple Silicon
@@ -3028,6 +3100,18 @@ window.pulse.dark {
   border-bottom-right-radius: 20px;
 }
 
+/* the Apps page's table: rows on the glass, not on a solid sheet */
+.pulse columnview.apps-table, .pulse columnview.apps-table > listview,
+.pulse columnview.apps-table > header { background-color: transparent; }
+.pulse columnview.apps-table > header { border-bottom: 1px solid rgba(52, 40, 130, 0.10); }
+.pulse.dark columnview.apps-table > header { border-bottom-color: rgba(255, 255, 255, 0.10); }
+.pulse columnview.apps-table > listview > row { padding-top: 2px; padding-bottom: 2px; }
+/* the number columns sort the biggest first, so their arrow points down for it */
+.pulse columnview.apps-table > header > button:not(:first-child) sort-indicator.ascending {
+  -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); }
+.pulse columnview.apps-table > header > button:not(:first-child) sort-indicator.descending {
+  -gtk-icon-source: -gtk-icontheme("pan-up-symbolic"); }
+
 /* dimmed text stays readable on the glass */
 .pulse .dim-label, .pulse .dimmed, .pulse row label.subtitle { opacity: 0.75; }
 /* the Specs page's rows: a small dimmed label above a value in full colour */
@@ -3358,6 +3442,30 @@ class Worker:
             self._wake.clear()
 
 
+class AppTraffic:
+    """Each app's network traffic on a Mac, from nettop: {pid: (bytes/s received, sent)}. nettop counts
+    since each app opened its connections, so the speeds come from two readings' difference."""
+
+    def __init__(self):
+        self.prev = (None, {})
+
+    def read(self):
+        now, totals = time.monotonic(), {}
+        text = _run("/usr/bin/nettop", "-P", "-L", "1", "-x", "-J", "bytes_in,bytes_out", timeout=10)
+        for line in text.splitlines()[1:]:
+            name_pid, _, rest = line.partition(",")  # "Google Chrome H.1234,5678,910,"
+            pid, received, sent = name_pid.rpartition(".")[2], *rest.split(",")[:2]
+            if pid.isdigit() and received.isdigit() and sent.isdigit():
+                totals[int(pid)] = (int(received), int(sent))
+        then, before = self.prev
+        self.prev = (now, totals)
+        if then is None:
+            return {}
+        dt = max(now - then, 1e-3)
+        return {pid: (max(r - before[pid][0], 0) / dt, max(s - before[pid][1], 0) / dt)
+                for pid, (r, s) in totals.items() if pid in before}
+
+
 class Sampler:
     """Takes the readings once a second, works out rates from how much each counter grew since the last
     time, and keeps the last hour of the graphed ones."""
@@ -3366,6 +3474,7 @@ class Sampler:
 
     def __init__(self):
         self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
+        self.apps_shown = False  # whether the Apps page shows: then each process's disk traffic is read too
         self.prev = self._counters()
         self.space = (-math.inf, [])  # (when read, each volume's space): read every few seconds
         self.net_session = [0.0, 0.0]  # bytes received and sent since Pulse started
@@ -3382,12 +3491,12 @@ class Sampler:
         worker.add("battery", 10, read_battery)
         if IS_MAC:
             worker.add("port names", 60, mac_port_names)
+            worker.add("app network", 2, AppTraffic().read, page="apps")
         worker.start()
 
-    @staticmethod
-    def _counters():
+    def _counters(self):
         return {"time": time.monotonic(), "cpu": read_cpu_times(), "net": read_interfaces(),
-                "procs": read_processes(), "swap": _safe("swap traffic", read_swap_bytes, (0, 0)),
+                "procs": read_processes(io=self.apps_shown), "swap": _safe("swap traffic", read_swap_bytes, (0, 0)),
                 "disks": _safe("disk traffic", read_disk_io, {})}
 
     def read(self):
@@ -3466,15 +3575,19 @@ class Sampler:
         s["volumes"] = self.space[1]
         s["uptime"] = read_uptime()
 
-        # apps: their share of the whole processor since the last reading, grouped by name
+        # each process: its share of the whole processor since the last reading, and its disk traffic
         ncores = max(len(usages) - 1, 1)
-        by_name = {}
-        for pid, (name, ticks, rss) in cur["procs"].items():
+        procs = []
+        for pid, (name, ticks, memory, threads, read, written) in cur["procs"].items():
             old = prev["procs"].get(pid)
-            delta = ticks - old[1] if old and old[0] == name else 0
-            c, m = by_name.get(name, (0.0, 0))
-            by_name[name] = (c + 100 * (delta / CLK) / dt / ncores, m + rss)
-        s["apps"] = sorted(by_name.items(), key=lambda kv: kv[1], reverse=True)
+            same = old is not None and old[0] == name  # not a new process given an old one's pid
+            disk = None
+            if read is not None and same and old[4] is not None:
+                disk = (max(read - old[4], 0) + max(written - old[5], 0)) / dt
+            procs.append((pid, name, 100 * (max(ticks - old[1], 0) / CLK) / dt / ncores if same else 0.0,
+                          memory, threads, disk))
+        s["procs"] = procs
+        s["app_net"] = self.worker.latest.get("app network") or {}
 
         for key in self.GRAPHED:
             self.history[key].append(s[key])
@@ -3483,7 +3596,7 @@ class Sampler:
 
 class LivePage(Gtk.ScrolledWindow):
     """The Live page: a card for each part of the computer with its reading now and a graph of the last
-    minute, 10 minutes or hour, then the sensors, the battery and the busiest apps."""
+    minute, 10 minutes or hour, then the battery and the sensors."""
 
     def __init__(self):
         super().__init__(vexpand=True)
@@ -3592,24 +3705,6 @@ class LivePage(Gtk.ScrolledWindow):
         self.sensors.details.append(self.sensor_rows)
         self.sensors.set_visible(False)
         root.append(self.sensors)
-
-        # --- top processes
-        # an app's share of the whole processor, as on the Processor card; the tools people compare with
-        # count 100% for each core instead, so one app can show 8 times as much there on 8 cores
-        self.proc_group = Adw.PreferencesGroup(
-            title="Busiest apps",
-            description="Sorted by processor use. 100% is the whole processor, where "
-                        f"{'Activity Monitor' if IS_MAC else 'top'} counts 100% for each core.")
-        self.proc_group.add_css_class("glass-list")
-        self.proc_rows = []
-        for _ in range(8):
-            row = Adw.ActionRow(title="—")
-            val = Gtk.Label()
-            val.add_css_class("numeric")
-            row.add_suffix(val)
-            self.proc_group.add(row)
-            self.proc_rows.append((row, val))
-        root.append(self.proc_group)
 
     def _core_names(self, n, kinds):
         """Each core's bar's label and tooltip: P1, P2… and E1, E2… on processors with two kinds of core."""
@@ -3889,20 +3984,236 @@ class LivePage(Gtk.ScrolledWindow):
         self._show_battery(s["battery_info"])
         self._show_sensors(s["sensors"])
 
-        # Busiest apps
-        top = s["apps"][:len(self.proc_rows)]
-        for (row, lbl), item in zip(self.proc_rows, top + [None] * len(self.proc_rows)):
-            if item is None:
-                row.set_title("—")
-                row.set_subtitle("")
-                lbl.set_label("")
-                continue
-            name, (cpu, rss) = item
-            row.set_title(GLib.markup_escape_text(name))
-            row.set_subtitle(f"{human_bytes(rss)} memory")
-            lbl.set_label(f"{cpu:.1f}%")
-
         self._show_graphs()
+
+
+class AppItem(GObject.Object):
+    """A row of the Apps page: an app (its processes together) or one process. Its texts are properties,
+    which the cells on screen follow; its numbers, for sorting, are in values."""
+    __gtype_name__ = "PulseAppItem"
+    name = GObject.Property(type=str, default="")
+    cpu = GObject.Property(type=str, default="")
+    memory = GObject.Property(type=str, default="")
+    threads = GObject.Property(type=str, default="")
+    disk = GObject.Property(type=str, default="")
+    network = GObject.Property(type=str, default="")
+    pids = GObject.Property(type=str, default="")
+
+    def __init__(self, name):
+        super().__init__(name=name)
+        self.values = {"name": name.lower()}
+        self.pid_list = []
+
+    def update(self, values, texts):
+        self.values.update(values)
+        for prop, text in texts.items():
+            if self.get_property(prop) != text:
+                self.set_property(prop, text)
+
+
+# the Apps page's columns: (property, title, numeric)
+APP_COLUMNS = (("name", "Name", False), ("cpu", "CPU %", True), ("memory", "Memory", True),
+               ("threads", "Threads", True), ("disk", "Disk", True), ("network", "Network", True),
+               ("pids", "Processes", True))
+
+
+class AppsPage(Gtk.Box):
+    """Every app, or every process, with its processor and memory use, threads and disk traffic (and its
+    network traffic on a Mac): sorted by any column, searched by name, and quit from here."""
+
+    def __init__(self, toasts):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=14, margin_bottom=14,
+                         margin_start=14, margin_end=14)
+        self.toasts = toasts
+        self.items = {}  # key (a name, or a pid) -> AppItem
+        self.group = load_settings().get("apps_group", True)  # an app's processes together, or each apart
+        self.bindings = {}
+        self.ncores = os.cpu_count() or 1
+
+        bar = Gtk.Box(spacing=8)
+        self.search = Gtk.SearchEntry(placeholder_text="Search by name", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.filter.changed(Gtk.FilterChange.DIFFERENT))
+        bar.append(self.search)
+        kinds = Gtk.Box(tooltip_text="One row for each app, or for each of its processes")
+        kinds.add_css_class("linked")
+        apps = Gtk.ToggleButton(label="Apps", active=self.group)
+        procs = Gtk.ToggleButton(label="Processes", active=not self.group, group=apps)
+        apps.connect("toggled", self._on_group)
+        kinds.append(apps)
+        kinds.append(procs)
+        bar.append(kinds)
+        self.quit_btn = Gtk.Button(label="Quit…", sensitive=False)
+        self.quit_btn.add_css_class("destructive-action")
+        self.quit_btn.connect("clicked", self._on_quit)
+        bar.append(self.quit_btn)
+        self.append(bar)
+        # the same scale as the Processor card; the tools people compare with count 100% for each core
+        note = Gtk.Label(xalign=0, wrap=True, label=(
+            f"CPU % is the share of the whole processor. {'Activity Monitor' if IS_MAC else 'top'} counts 100% "
+            f"for each core, so it shows up to {self.ncores} times as much. "
+            + ("Other users' processes, such as the system's own, aren't listed: macOS lets only root read them."
+               if IS_MAC else "Disk traffic shows for your own processes only.")))
+        note.add_css_class("caption")
+        note.add_css_class("dim-label")
+        self.append(note)
+
+        self.store = Gio.ListStore(item_type=AppItem)
+        self.filter = Gtk.CustomFilter.new(self._match, None)
+        self.sort_model = Gtk.SortListModel(model=Gtk.FilterListModel(model=self.store, filter=self.filter))
+        self.selection = Gtk.SingleSelection(model=self.sort_model, autoselect=False, can_unselect=True)
+        self.selection.connect("notify::selected-item", lambda *_: self._update_quit())
+        self.view = Gtk.ColumnView(model=self.selection, show_row_separators=False)
+        self.view.add_css_class("apps-table")
+        self.columns = {}
+        for prop, title, numeric in APP_COLUMNS:
+            factory = Gtk.SignalListItemFactory()
+            factory.connect("setup", self._setup_cell, numeric)
+            factory.connect("bind", self._bind_cell, prop)
+            factory.connect("unbind", self._unbind_cell)
+            column = Gtk.ColumnViewColumn(title=title, factory=factory, expand=prop == "name", resizable=True)
+            column.set_sorter(Gtk.CustomSorter.new(self._compare, (prop, numeric)))
+            self.view.append_column(column)
+            self.columns[prop] = column
+        self.columns["network"].set_visible(IS_MAC)  # Linux keeps no count of an app's traffic for others to read
+        self.columns["pids"].set_title("Processes" if self.group else "PID")
+        self.sort_model.set_sorter(self.view.get_sorter())
+        self.view.sort_by_column(self.columns["cpu"], Gtk.SortType.ASCENDING)  # numbers: the biggest first
+        scroller = Gtk.ScrolledWindow(child=self.view, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        scroller.add_css_class("glass")
+        scroller.add_css_class("apps-frame")
+        self.append(scroller)
+
+    # ------------------------------------------------------------ the table
+    def _setup_cell(self, _factory, cell, numeric):
+        label = Gtk.Label(xalign=1 if numeric else 0, ellipsize=Pango.EllipsizeMode.END)
+        if numeric:
+            label.add_css_class("numeric")
+        cell.set_child(label)
+
+    def _bind_cell(self, _factory, cell, prop):
+        self.bindings[cell] = cell.get_item().bind_property(prop, cell.get_child(), "label",
+                                                             GObject.BindingFlags.SYNC_CREATE)
+
+    def _unbind_cell(self, _factory, cell):
+        binding = self.bindings.pop(cell, None)
+        if binding:
+            binding.unbind()
+
+    @staticmethod
+    def _compare(a, b, how):
+        prop, numeric = how
+        x, y = a.values.get(prop, -1), b.values.get(prop, -1)
+        order = (x > y) - (x < y)
+        # a click on a number's column puts the biggest at the top first, as Activity Monitor does
+        return -order if numeric else order
+
+    def _match(self, item, _data):
+        query = self.search.get_text().strip().lower()
+        return not query or query in item.values["name"]
+
+    def _on_group(self, button):
+        self.group = button.get_active()
+        save_setting("apps_group", self.group)
+        self.columns["pids"].set_title("Processes" if self.group else "PID")
+        self.store.remove_all()
+        self.items = {}
+        if self.last:
+            self.show(self.last)
+
+    # ------------------------------------------------------------ updates
+    last = None
+
+    def show(self, s):
+        """Fill the table from a Sampler reading: each row's numbers change in place, so what is selected
+        stays selected."""
+        self.last = s
+        rows = {}
+        for pid, name, cpu, memory, threads, disk in s["procs"]:
+            row = rows.setdefault(name if self.group else pid, {
+                "name": name, "pids": [], "cpu": 0.0, "memory": 0, "threads": 0, "disk": None, "network": None})
+            row["pids"].append(pid)
+            row["cpu"] += cpu
+            row["memory"] += memory
+            row["threads"] += threads
+            if disk is not None:
+                row["disk"] = (row["disk"] or 0) + disk
+            if pid in s["app_net"]:
+                row["network"] = (row["network"] or 0) + sum(s["app_net"][pid])
+        gone = [key for key in self.items if key not in rows]
+        if len(gone) > 50:  # cheaper to start over than to find each
+            self.store.remove_all()
+            self.items = {}
+        else:
+            for key in gone:
+                found, position = self.store.find(self.items.pop(key))
+                if found:
+                    self.store.remove(position)
+        new = []
+        for key, row in rows.items():
+            item = self.items.get(key)
+            if item is None:
+                item = self.items[key] = AppItem(row["name"])
+                new.append(item)
+            item.pid_list = row["pids"]
+            item.update({"cpu": row["cpu"], "memory": row["memory"], "threads": row["threads"],
+                         "disk": -1 if row["disk"] is None else row["disk"],
+                         "network": -1 if row["network"] is None else row["network"],
+                         "pids": len(row["pids"]) if self.group else row["pids"][0]}, {
+                "cpu": f"{row['cpu']:.1f}", "memory": human_bytes(row["memory"]), "threads": f"{row['threads']:,}",
+                "disk": "—" if row["disk"] is None else human_bytes(row["disk"], True),
+                "network": "—" if row["network"] is None else human_bytes(row["network"], True),
+                "pids": f"{len(row['pids'])}" if self.group else f"{row['pids'][0]}"})
+        if new:
+            self.store.splice(self.store.get_n_items(), 0, new)
+        column = self.view.get_sorter().get_primary_sort_column()
+        if column and column.get_sorter():
+            column.get_sorter().changed(Gtk.SorterChange.DIFFERENT)  # the numbers moved: sort again
+        self._update_quit()
+
+    # ------------------------------------------------------------ quitting
+    def _targets(self):
+        """The selected row's name and processes, never Pulse's own."""
+        item = self.selection.get_selected_item()
+        if item is None:
+            return None, []
+        return item.name, [pid for pid in item.pid_list if pid != os.getpid()]
+
+    def _update_quit(self):
+        self.quit_btn.set_sensitive(bool(self._targets()[1]))
+
+    def _on_quit(self, _button):
+        name, pids = self._targets()
+        if not pids:
+            return
+        dialog = Adw.AlertDialog(
+            heading=f"Quit {name}?",
+            body=(f"This quits its {len(pids)} processes. " if len(pids) > 1 else "")
+            + "Quit asks it to stop; Force Quit stops it at once, even if it doesn't answer. Either way, "
+              "anything it hasn't saved may be lost.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("force", "Force Quit")
+        dialog.add_response("quit", "Quit")
+        dialog.set_response_appearance("force", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("quit", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("quit")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_quit_response, name, pids)
+        dialog.present(self)
+
+    def _on_quit_response(self, _dialog, response, name, pids):
+        if response not in ("quit", "force"):
+            return
+        refused = 0
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL if response == "force" else signal.SIGTERM)
+            except ProcessLookupError:  # gone already
+                pass
+            except PermissionError:
+                refused += 1
+        if refused:
+            self.toasts.add_toast(Adw.Toast(title=f"Couldn't quit {GLib.markup_escape_text(name)}: only its owner "
+                                                  "or an admin can"))
 
 
 class PulseWindow(Adw.ApplicationWindow):
@@ -3931,7 +4242,7 @@ class PulseWindow(Adw.ApplicationWindow):
                                    tooltip_text="Reset zoom (⌘0)" if IS_MAC else "Reset zoom (Ctrl+0)")
         self.zoom_btn.add_css_class("numeric")
         header.pack_end(self.zoom_btn)
-        # two pages: Live, the monitor, and Specs, what the computer is made of
+        # three pages: Live, the monitor; Apps, what runs; and Specs, what the computer is made of
         self.stack = Adw.ViewStack()
         header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
         toolbar.add_top_bar(header)
@@ -3941,6 +4252,8 @@ class PulseWindow(Adw.ApplicationWindow):
         # the zoom scales the pages but not the header bar, as a web browser does
         self.zoom_layout = ZoomLayout(self.zoom)
         toasts = Adw.ToastOverlay(child=Adw.Bin(child=self.stack, layout_manager=self.zoom_layout))
+        self.apps = AppsPage(toasts)
+        self.stack.add_titled_with_icon(self.apps, "apps", "Apps", "view-app-grid-symbolic")
         self.specs_page = SpecsPage(toasts)
         self.stack.add_titled_with_icon(self.specs_page, "specs", "Specs", "computer-symbolic")
         self.stack.connect("notify::visible-child-name", self._on_page)
@@ -3955,6 +4268,7 @@ class PulseWindow(Adw.ApplicationWindow):
         self.sampler = Sampler()
         self.sampler.worker.show(self.stack.get_visible_child_name())
         self.paused = False
+        self.last_sample = None
         # No update right away: the readings above are only milliseconds old, which would make the
         # first CPU, network and process numbers wrong. The timer's first update comes a full interval later.
         GLib.timeout_add(REFRESH_MS, self._tick)
@@ -3969,9 +4283,13 @@ class PulseWindow(Adw.ApplicationWindow):
                 self.remove_css_class(cls)
 
     def _on_page(self, stack, _pspec):
+        page = stack.get_visible_child_name()
         if getattr(self, "sampler", None):
-            self.sampler.worker.show(stack.get_visible_child_name())
-        specs = stack.get_visible_child_name() == "specs"
+            self.sampler.worker.show(page)
+            self.sampler.apps_shown = page == "apps"  # each process's disk traffic is read only for it
+            if page == "apps" and self.last_sample and not self.paused:
+                self.apps.show(self.last_sample)
+        specs = page == "specs"
         self.pause_btn.set_visible(not specs)  # pausing is for the live numbers
         if specs:
             self.specs_page.load()
@@ -3984,9 +4302,11 @@ class PulseWindow(Adw.ApplicationWindow):
 
     def _tick(self):
         try:
-            sample = self.sampler.read()
+            sample = self.last_sample = self.sampler.read()
             if not self.paused:
                 self.live.show(sample, self.sampler.history)
+                if self.stack.get_visible_child_name() == "apps":
+                    self.apps.show(sample)
         except Exception as e:  # never let one bad read kill the timer
             print("Pulse update error:", e)
         return True
