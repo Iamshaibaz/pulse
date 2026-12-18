@@ -234,6 +234,123 @@ def read_net_bytes():
     return net_totals(read_interfaces())
 
 
+# network detail: each connection's address, the Wi-Fi signal, how fast the router answers. Some of these
+# run commands, so the Worker reads them, away from the window.
+class IfAddrs(ctypes.Structure):  # struct ifaddrs, <ifaddrs.h>
+    pass
+
+
+IfAddrs._fields_ = [("ifa_next", ctypes.POINTER(IfAddrs)), ("ifa_name", ctypes.c_char_p),
+                    ("ifa_flags", ctypes.c_uint), ("ifa_addr", ctypes.c_void_p), ("ifa_netmask", ctypes.c_void_p),
+                    ("ifa_dstaddr", ctypes.c_void_p), ("ifa_data", ctypes.c_void_p)]
+_libc_any = []  # the C library, loaded when first wanted
+
+
+def read_addresses():
+    """Each interface's IP addresses, IPv4 first: {iface: ["192.168.1.20", "2a02:…"]}. Link-local ones
+    (169.254.…, fe80::…), which any connection has, are left out."""
+    if not _libc_any:
+        libc = ctypes.CDLL(None)
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(IfAddrs))]
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(IfAddrs)]
+        _libc_any.append(libc)
+    libc, head = _libc_any[0], ctypes.POINTER(IfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)):
+        return {}
+    out = {}
+    try:
+        node = head
+        while node:
+            ifa = node.contents
+            addr = None
+            if ifa.ifa_addr:
+                raw = ctypes.string_at(ifa.ifa_addr, 2)  # BSD's sockaddr starts with its length
+                family = raw[1] if IS_MAC else int.from_bytes(raw, sys.byteorder)
+                if family == socket.AF_INET:
+                    addr = socket.inet_ntop(family, ctypes.string_at(ifa.ifa_addr + 4, 4))
+                    addr = None if addr.startswith("169.254.") else addr
+                elif family == socket.AF_INET6:
+                    addr = socket.inet_ntop(family, ctypes.string_at(ifa.ifa_addr + 8, 16))
+                    addr = None if addr.lower().startswith("fe80") else addr
+            if addr:
+                out.setdefault(ifa.ifa_name.decode(errors="replace"), []).append(addr)
+            node = ifa.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return {name: sorted(addrs, key=lambda a: ":" in a) for name, addrs in out.items()}
+
+
+def read_gateway():
+    """The router: (its IPv4 address, the interface that reaches it), from the default route; or None."""
+    best = None
+    for line in (_read(f"{PROCFS}/net/route") or "").splitlines()[1:]:
+        f = line.split()  # Iface Destination Gateway Flags RefCnt Use Metric Mask…, in hex
+        if len(f) >= 8 and f[1] == "00000000" and int(f[3], 16) & 2:  # to anywhere, through a gateway
+            if best is None or int(f[6]) < best[0]:
+                best = (int(f[6]), socket.inet_ntoa(struct.pack("=I", int(f[2], 16))), f[0])
+    return best[1:] if best else None
+
+
+def find_tool(name):
+    """A command's path, looking in the admin folders too (iw is in /usr/sbin, out of most users' PATH)."""
+    return shutil.which(name, path=os.pathsep.join((os.environ.get("PATH", ""), "/usr/sbin", "/sbin",
+                                                   "/usr/bin", "/bin")))
+
+
+def ping_ms(host):
+    """How long host takes to answer one ping, in ms; None if it doesn't answer within a second, False
+    where there's no ping command."""
+    ping = "/sbin/ping" if IS_MAC else find_tool("ping")
+    if not ping:
+        return False
+    wait = ("-t", "1") if IS_MAC else ("-W", "1")  # macOS's -W is in ms, Linux's in seconds
+    m = re.search(r"time[=<]([\d.]+) ?ms", _run(ping, "-n", "-c", "1", *wait, host, timeout=3))
+    return float(m.group(1)) if m else None
+
+
+def read_wifi():
+    """The Wi-Fi connection now: {"iface", "signal" and "noise" in dBm, "rate" in Mb/s}; None if there's
+    none. Linux gives the signal in /proc/net/wireless, and iw (when installed) the speed."""
+    for line in (_read(f"{PROCFS}/net/wireless") or "").splitlines()[2:]:
+        iface, _, rest = line.partition(":")
+        f = rest.split()  # status, link quality, signal level, noise level…
+        if len(f) < 4:
+            continue
+        signal, noise = float(f[2].rstrip(".")), float(f[3].rstrip("."))
+        if signal > 0:  # some drivers give it as an unsigned byte
+            signal -= 256
+        if signal <= -256 or signal == 0:  # not connected
+            continue
+        wifi = {"iface": iface.strip(), "signal": signal, "noise": noise if -256 < noise < 0 else None, "rate": None}
+        iw = find_tool("iw")
+        link = iw and iw_link(_run(iw, "dev", wifi["iface"], "link", timeout=3))
+        if link:
+            wifi["rate"] = link.get("rate")
+        return wifi
+    return None
+
+
+def read_link_speeds(interfaces):
+    """Each Ethernet port's speed now, in Mb/s: {iface: speed}."""
+    speeds = {}
+    for name, (_, _, kind) in interfaces.items():
+        if kind == "ethernet":
+            try:
+                speed = ethtool_link(name).get("speed")
+            except OSError:  # a driver that doesn't say, as many virtual machines' don't
+                speed = None
+            if speed:
+                speeds[name] = speed
+    return speeds
+
+
+VPN_NAMES = (("wg", "WireGuard"), ("tailscale", "Tailscale"), ("zt", "ZeroTier"), ("ppp", "PPP"))  # by name
+
+
+def wifi_quality(dbm):
+    return "excellent" if dbm >= -55 else "good" if dbm >= -65 else "fair" if dbm >= -75 else "weak"
+
+
 def read_cpu_temp():
     """Best-effort CPU temperature in °C, or None."""
     base = "/sys/class/hwmon"
@@ -821,6 +938,7 @@ def mac_read_interfaces():
                     name = f"if{index}"
             out[name] = (_net_total(index, 0, ifm.ifm_data.ifi_ibytes),
                          _net_total(index, 1, ifm.ifm_data.ifi_obytes), mac_net_kind(name, ifm.ifm_flags))
+            _mac_link_bps[name] = ifm.ifm_data.ifi_baudrate
         off += msglen
     for key in [k for k in _net_counters if k[0] not in seen]:  # interfaces that went away
         del _net_counters[key]
@@ -831,6 +949,7 @@ def mac_read_interfaces():
 
 # (interface index, 0 = received / 1 = sent) -> [last counter from the kernel, running total]
 _net_counters = {}
+_mac_link_bps = {}  # interface -> its link's speed in bits/s, as the driver says
 
 
 def _net_total(index, direction, counter):
@@ -852,6 +971,68 @@ def _net_total(index, direction, counter):
         total += counter
     entry[:] = [counter, total]
     return total
+
+
+def mac_read_link_speeds(interfaces):
+    """Like read_link_speeds, from what the interfaces' drivers told the last mac_read_interfaces."""
+    return {name: _mac_link_bps[name] // 1_000_000 for name, (_, _, kind) in interfaces.items()
+            if kind == "ethernet" and _mac_link_bps.get(name, 0) >= 1_000_000}
+
+
+def mac_read_gateway():
+    """Like read_gateway, from `route get default`."""
+    text = _run("/sbin/route", "-n", "get", "default", timeout=3)
+    gateway, iface = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", text), re.search(r"interface:\s*(\S+)", text)
+    return (gateway.group(1), iface and iface.group(1)) if gateway else None
+
+
+def mac_port_names():
+    """What System Settings calls each network port: {"en0": "Ethernet", "en1": "Wi-Fi", …}."""
+    names, port = {}, None
+    for line in _run("/usr/sbin/networksetup", "-listallhardwareports", timeout=10).splitlines():
+        key, _, value = line.partition(":")
+        if key == "Hardware Port":
+            port = value.strip()
+        elif key == "Device" and port:
+            names[value.strip()] = port
+            if port in ("Wi-Fi", "AirPort"):
+                _mac_wifi_port[0] = value.strip()
+    return names
+
+
+_objc_calls = {}  # (return type, argument types) -> objc_msgSend as a function of those
+
+
+def objc_send(restype, target, selector, *args, argtypes=()):
+    """Call target's Objective-C method selector, which returns restype."""
+    key = (restype, tuple(argtypes))
+    if key not in _objc_calls:
+        _objc_calls[key] = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(
+            ("objc_msgSend", _objc))
+    return _objc_calls[key](target, _objc.sel_registerName(selector), *args)
+
+
+def mac_read_wifi():
+    """Like read_wifi, from CoreWLAN, which needs no Location permission for the signal (only for the
+    network's name, which Pulse doesn't show)."""
+    if not _objc_calls.get("wlan"):
+        ctypes.CDLL("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
+        _objc_calls["wlan"] = True
+    pool = _objc.objc_autoreleasePoolPush()  # this thread's: what the calls below hand back is freed here
+    try:
+        client = objc_send(ctypes.c_void_p, _objc.objc_getClass(b"CWWiFiClient"), b"sharedWiFiClient")
+        iface = client and objc_send(ctypes.c_void_p, client, b"interface")
+        signal = iface and objc_send(ctypes.c_long, iface, b"rssiValue")
+        if not signal:  # no Wi-Fi, or not connected
+            return None
+        name = objc_send(ctypes.c_void_p, iface, b"interfaceName")
+        name = name and objc_send(ctypes.c_char_p, name, b"UTF8String").decode()
+        if name:
+            _mac_wifi_port[0] = name
+        return {"iface": name, "signal": signal, "noise": objc_send(ctypes.c_long, iface, b"noiseMeasurement") or None,
+                "rate": objc_send(ctypes.c_double, iface, b"transmitRate") or None}
+    finally:
+        _objc.objc_autoreleasePoolPop(pool)
 
 
 def mac_read_cpu_temp():
@@ -969,6 +1150,10 @@ if IS_MAC:
     _statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
 
     _VP = ctypes.c_void_p
+    _objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    _objc.objc_getClass.restype = _objc.sel_registerName.restype = _objc.objc_autoreleasePoolPush.restype = _VP
+    _objc.objc_getClass.argtypes = _objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    _objc.objc_autoreleasePoolPop.argtypes = [_VP]
     _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     _iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
     for fn, res, args in (
@@ -1012,6 +1197,9 @@ if IS_MAC:
     disk_label = mac_disk_label
     read_volumes = mac_read_volumes
     read_interfaces = mac_read_interfaces
+    read_link_speeds = mac_read_link_speeds
+    read_gateway = mac_read_gateway
+    read_wifi = mac_read_wifi
     read_cpu_temp = mac_read_cpu_temp
     read_battery = mac_read_battery
     read_uptime = mac_read_uptime
@@ -1027,9 +1215,9 @@ def human_bytes(n, per_sec=False, base=1024):
     units = ["B", "KB", "MB", "GB", "TB"]
     n = float(n)
     for u in units:
-        if n < base or u == units[-1]:
-            s = f"{n:.0f} {u}" if u in ("B", "KB") else f"{n:.1f} {u}"
-            return s + ("/s" if per_sec else "")
+        digits = 0 if u in ("B", "KB") else 1
+        if round(n, digits) < base or u == units[-1]:  # 1023.7 B is "1 KB", not "1024 B"
+            return f"{n:.{digits}f} {u}" + ("/s" if per_sec else "")
         n /= base
 
 
@@ -2742,6 +2930,46 @@ class ZoomLayout(Gtk.LayoutManager):
         child.allocate(w, h, -1, None if zoom == 1 else Gsk.Transform.new().scale(zoom, zoom))
 
 
+class Worker:
+    """Readings too slow for the window's second, such as those that run a command: a thread of their
+    own takes each as often as it's worth, and the window shows the latest. It only reads; it never
+    touches the window."""
+
+    def __init__(self):
+        self.latest = {}  # name -> the latest reading, once taken
+        self.jobs = []
+        self.showing = set()  # the page on screen: some readings are only worth taking for it
+        self._wake = threading.Event()
+
+    def add(self, name, every, read, page=None):
+        """Take read() every so many seconds, or only while page is on screen."""
+        self.jobs.append({"name": name, "every": every, "read": read, "page": page, "due": 0.0, "failed": False})
+
+    def start(self):
+        threading.Thread(target=self._run, name="pulse-worker", daemon=True).start()
+
+    def show(self, page):
+        """Say which page is on screen, so that its readings start at once."""
+        self.showing = {page}
+        self._wake.set()
+
+    def _run(self):
+        while True:
+            for job in self.jobs:
+                if job["due"] > time.monotonic() or (job["page"] and job["page"] not in self.showing):
+                    continue
+                try:
+                    self.latest[job["name"]] = job["read"]()
+                except Exception as e:  # each comes from a different place, with its own surprises
+                    if not job["failed"]:  # once is enough to tell
+                        print(f"Pulse: couldn't read the {job['name']}: {e!r}", file=sys.stderr)
+                    job["failed"] = True
+                    self.latest[job["name"]] = None
+                job["due"] = time.monotonic() + job["every"]
+            self._wake.wait(0.5)
+            self._wake.clear()
+
+
 class Sampler:
     """Takes the readings once a second, works out rates from how much each counter grew since the last
     time, and keeps the last hour of the graphed ones."""
@@ -2752,6 +2980,18 @@ class Sampler:
         self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
         self.prev = self._counters()
         self.space = (-math.inf, [])  # (when read, each volume's space): read every few seconds
+        self.net_session = [0.0, 0.0]  # bytes received and sent since Pulse started
+        self.worker = worker = Worker()
+        worker.add("addresses", 5, read_addresses)
+        worker.add("router", 15, read_gateway)
+        # only the router is asked, and only while the Live page shows
+        worker.add("ping", 5, lambda: ping_ms(worker.latest["router"][0]) if worker.latest.get("router") else None,
+                   page="live")
+        worker.add("wifi", 3, read_wifi, page="live")
+        worker.add("link speeds", 30, lambda: read_link_speeds(self.prev["net"]))
+        if IS_MAC:
+            worker.add("port names", 60, mac_port_names)
+        worker.start()
 
     @staticmethod
     def _counters():
@@ -2797,10 +3037,21 @@ class Sampler:
             old = prev["net"].get(name)
             nets[name] = {"kind": kind, "in": max(rx - old[0], 0) / dt if old else 0.0,
                           "out": max(tx - old[1], 0) / dt if old else 0.0}
-        counted = hardware_ifaces(cur["net"])
+        s["counted"] = counted = hardware_ifaces(cur["net"])
         s["nets"] = nets
         s["net_in"] = sum(nets[n]["in"] for n in counted)
         s["net_out"] = sum(nets[n]["out"] for n in counted)
+        self.net_session[0] += s["net_in"] * dt
+        self.net_session[1] += s["net_out"] * dt
+        s["net_session"] = tuple(self.net_session)
+        latest = self.worker.latest
+        s["addresses"] = latest.get("addresses") or {}
+        s["router"] = latest.get("router")
+        # ms; None: no answer; False: no ping command; "asking" until the first answer
+        s["ping"] = latest["ping"] if "ping" in latest else "asking"
+        s["wifi"] = latest.get("wifi")
+        s["link_speeds"] = latest.get("link speeds") or {}
+        s["port_names"] = latest.get("port names") or {}
 
         disks = {}
         for name, (read, written, busy) in cur["disks"].items():
@@ -2905,9 +3156,13 @@ class LivePage(Gtk.ScrolledWindow):
             self.mem.details.append(w)
         root.append(self.mem)
 
-        # --- network: received and sent
+        # --- network: received and sent, then each connection
         self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2)
         self.net.sub.set_label("Received ↓ and sent ↑")
+        self.net_facts = Facts()
+        self.net_rows = RowList()
+        for w in (self.net_facts, self.net_rows):
+            self.net.details.append(w)
         root.append(self.net)
 
         # --- disks: how fast they read and write, each disk, then each volume's space
@@ -2993,6 +3248,42 @@ class LivePage(Gtk.ScrolledWindow):
             facts.append(("Threads", f"{threads:,}"))
         return facts
 
+    @staticmethod
+    def _net_facts(s):
+        note = "Since Pulse started, over the network hardware (Wi-Fi and Ethernet)"
+        facts = [("Received", human_bytes(s["net_session"][0]), note), ("Sent", human_bytes(s["net_session"][1]), note)]
+        ping, router = s["ping"], s["router"]
+        if router and ping is not False:
+            text = ("…" if ping == "asking" else "No answer" if ping is None
+                    else f"{ping:.0f} ms" if ping >= 10 else f"{ping:.1f} ms")
+            facts.append(("Router", text, f"How long your router ({router[0]}) takes to answer a ping. Pulse asks "
+                                          "only the router, nothing on the internet, every 5 seconds while this "
+                                          "page shows."))
+        return facts
+
+    @staticmethod
+    def _net_rows(s):
+        """A row for each connection that has an address: what it is, the address, the Wi-Fi signal or
+        Ethernet speed, and its traffic now."""
+        wifi, rows = s["wifi"], []
+        order = {"wifi": 0, "ethernet": 1, "vpn": 2}
+        for name, n in sorted(s["nets"].items(), key=lambda kv: (order.get(kv[1]["kind"], 3), kv[0])):
+            addresses = s["addresses"].get(name)
+            if not addresses or n["kind"] == "loopback" or (n["kind"] == "virtual" and name not in s["counted"]):
+                continue
+            title = s["port_names"].get(name) or {"wifi": "Wi-Fi", "ethernet": "Ethernet"}.get(n["kind"]) or (
+                next((t for prefix, t in VPN_NAMES if name.startswith(prefix)), "VPN") if n["kind"] == "vpn" else name)
+            note = ([name] if title != name else []) + [addresses[0]]
+            if wifi and wifi["iface"] == name:
+                note.append(f"signal {wifi['signal']:.0f} dBm, {wifi_quality(wifi['signal'])}")
+                if wifi["rate"]:
+                    note.append(format_mbps(wifi["rate"]))
+            elif name in s["link_speeds"]:
+                note.append(format_mbps(s["link_speeds"][name]))
+            rows.append((name, title, " · ".join(note),
+                         f"↓ {human_bytes(n['in'], True)}  ↑ {human_bytes(n['out'], True)}"))
+        return rows
+
     def _on_range(self, button, seconds):
         if button.get_active() and seconds != self.range:
             self.range = seconds
@@ -3074,9 +3365,11 @@ class LivePage(Gtk.ScrolledWindow):
         else:
             self.swap.set("Swap", "Off: no swap configured", "", 0)
 
-        # Network
+        # Network, then what came and went since Pulse started, how fast the router answers, each connection
         self.net.values[0].set_label(f"↓ {human_bytes(s['net_in'], True)}")
         self.net.values[1].set_label(f"↑ {human_bytes(s['net_out'], True)}")
+        self.net_facts.set(self._net_facts(s))
+        self.net_rows.sync(self._net_rows(s))
 
         # Disks: what each reads and writes (with how busy it is, where Linux says), then each volume's space
         self.disk.values[0].set_label(f"R {human_bytes(s['disk_read'], True)}")
@@ -3178,6 +3471,7 @@ class PulseWindow(Adw.ApplicationWindow):
         self._show_zoom()
 
         self.sampler = Sampler()
+        self.sampler.worker.show(self.stack.get_visible_child_name())
         self.paused = False
         # No update right away: the readings above are only milliseconds old, which would make the
         # first CPU, network and process numbers wrong. The timer's first update comes a full interval later.
@@ -3193,6 +3487,8 @@ class PulseWindow(Adw.ApplicationWindow):
                 self.remove_css_class(cls)
 
     def _on_page(self, stack, _pspec):
+        if getattr(self, "sampler", None):
+            self.sampler.worker.show(stack.get_visible_child_name())
         specs = stack.get_visible_child_name() == "specs"
         self.pause_btn.set_visible(not specs)  # pausing is for the live numbers
         if specs:
