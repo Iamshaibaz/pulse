@@ -351,55 +351,97 @@ def wifi_quality(dbm):
     return "excellent" if dbm >= -55 else "good" if dbm >= -65 else "fair" if dbm >= -75 else "weak"
 
 
-def read_cpu_temp():
-    """Best-effort CPU temperature in °C, or None."""
-    base = "/sys/class/hwmon"
-    preferred = ("k10temp", "coretemp", "zenpower", "cpu_thermal", "acpitz")
-    found = {}
-    try:
-        for hw in os.listdir(base):
-            path = os.path.join(base, hw)
-            try:
-                with open(os.path.join(path, "name")) as f:
-                    name = f.read().strip()
-            except OSError:
+# sensors: what the kernel's hardware monitors (hwmon) give, named by the chip they belong to
+HWMON_TITLES = (("coretemp", "Processor"), ("k10temp", "Processor"), ("zenpower", "Processor"),
+                ("cpu_thermal", "Processor"), ("soc_thermal", "Processor"), ("nvme", "SSD"), ("drivetemp", "Disk"),
+                ("amdgpu", "Graphics"), ("radeon", "Graphics"), ("nouveau", "Graphics"), ("i915", "Graphics"),
+                ("xe", "Graphics"), ("iwlwifi", "Wi-Fi"), ("mt7", "Wi-Fi"), ("ath1", "Wi-Fi"), ("pch_", "Chipset"),
+                ("acpitz", "Motherboard"), ("nct", "Motherboard"), ("it87", "Motherboard"), ("f718", "Motherboard"),
+                ("thinkpad", "Laptop"), ("dell_smm", "Laptop"), ("asus", "Laptop"), ("hp", "Laptop"),
+                ("applesmc", "Mac"), ("BAT", "Battery"), ("spd", "Memory"), ("jc42", "Memory"))
+
+
+def _numbered(path):
+    """temp2_input before temp10_input."""
+    return [int(n) for n in re.findall(r"\d+", os.path.basename(path))]
+
+
+def read_sensors():
+    """Temperatures, fans and power: {"temps": [(title, hottest °C, note)], "fans": [(title, rpm, slowest,
+    fastest)], "power": [(title, W, note)], "cpu": the processor's °C or None, "thermal": None}."""
+    out = {"temps": [], "fans": [], "power": [], "cpu": None, "thermal": None}
+    for hw in sorted(glob.glob(f"{SYSFS}/class/hwmon/hwmon*"), key=_numbered):
+        chip = _read(hw + "/name") or ""
+        title = next((t for prefix, t in HWMON_TITLES if chip.startswith(prefix)), chip)
+        model = " ".join((_read(hw + "/device/model") or "").split())  # an NVMe drive's
+        readings = []
+        inputs = sorted(glob.glob(hw + "/temp*_input"), key=_numbered)
+        for path in inputs:
+            value = _int(_read(path))  # m°C
+            if value is not None and -40000 < value < 150000 and value != 0:
+                label = _read(path[:-6] + "_label") or (f"sensor {_numbered(path)[0]}" if len(inputs) > 1 else "")
+                readings.append((label, value / 1000))
+        if readings:
+            hottest = max(t for _, t in readings)
+            shown = ", ".join(f"{label} {t:.0f} °C" for label, t in readings[:4] if label)
+            more = f" and {len(readings) - 4} more" if len(readings) > 4 else ""
+            out["temps"].append((title, hottest, " · ".join(filter(None, (model, shown + more)))))
+            if title == "Processor" and (out["cpu"] is None or hottest > out["cpu"]):
+                out["cpu"] = hottest
+        fans = sorted(glob.glob(hw + "/fan*_input"), key=_numbered)
+        for path in fans:
+            rpm = _int(_read(path))
+            # a board lists headers with no fan on them at 0; a laptop's only fan can stop when cool
+            if rpm is None or (rpm == 0 and len(fans) > 2):
                 continue
-            temps = []
-            for fn in os.listdir(path):
-                if fn.startswith("temp") and fn.endswith("_input"):
-                    try:
-                        with open(os.path.join(path, fn)) as f:
-                            temps.append(int(f.read().strip()) / 1000)
-                    except (OSError, ValueError):
-                        pass
-            if temps:
-                found[name] = max(temps)
-    except OSError:
-        return None
-    for name in preferred:
-        if name in found:
-            return found[name]
-    return None
+            label = _read(path[:-6] + "_label") or (f"Fan {_numbered(path)[0]}" if len(fans) > 1 else "Fan")
+            out["fans"].append((label, rpm, _int(_read(path[:-6] + "_min")), _int(_read(path[:-6] + "_max"))))
+        for path in sorted(glob.glob(hw + "/power*_average") + glob.glob(hw + "/power*_input"), key=_numbered):
+            microwatts = _int(_read(path))
+            if microwatts:
+                label = _read(re.sub(r"_(average|input)$", "_label", path))
+                out["power"].append((f"{title} power", microwatts / 1e6, label or ""))
+                break  # one per chip: average and input are the same reading
+    if out["cpu"] is None:  # no processor chip in hwmon: the ACPI thermal zone is the nearest
+        out["cpu"] = next((t for title, t, _ in out["temps"] if title == "Motherboard"), None)
+    order = [title for _, title in HWMON_TITLES]
+    out["temps"].sort(key=lambda temp: order.index(temp[0]) if temp[0] in order else len(order))
+    return out
 
 
 def read_battery():
-    base = "/sys/class/power_supply"
-    try:
-        for dev in os.listdir(base):
-            p = os.path.join(base, dev)
-            try:
-                with open(os.path.join(p, "type")) as f:
-                    if f.read().strip() != "Battery":
-                        continue
-                with open(os.path.join(p, "capacity")) as f:
-                    cap = int(f.read().strip())
-                with open(os.path.join(p, "status")) as f:
-                    status = f.read().strip()
-                return cap, status
-            except (OSError, ValueError):
-                continue
-    except OSError:
-        pass
+    """The battery: {"percent", "status" (Charging, Discharging, Full, Not charging), "time_left" in s,
+    "health" in % of its first capacity, "cycles", "watts" going in or out, "temp" in °C}, leaving out what it
+    doesn't tell; None without one."""
+    for path in sorted(glob.glob(f"{SYSFS}/class/power_supply/*")):
+        # "Device": a mouse's or headphones' battery, not the computer's
+        if _read(path + "/type") != "Battery" or _read(path + "/scope") == "Device":
+            continue
+        percent = _int(_read(path + "/capacity"))
+        if percent is None:
+            continue
+        bat = {"percent": percent, "status": _read(path + "/status") or "Unknown"}
+        # energy in µWh and power in µW, or else charge in µAh and current in µA
+        now, full, design = (_int(_read(f"{path}/energy_{k}")) for k in ("now", "full", "full_design"))
+        rate = _int(_read(path + "/power_now"))
+        watts = rate and abs(rate) / 1e6
+        if now is None:
+            now, full, design = (_int(_read(f"{path}/charge_{k}")) for k in ("now", "full", "full_design"))
+            rate, volts = _int(_read(path + "/current_now")), _int(_read(path + "/voltage_now"))
+            watts = rate and volts and abs(rate) * volts / 1e12
+        rate = abs(rate or 0)  # some drivers give it below 0 while draining
+        if rate and now is not None:
+            if bat["status"] == "Discharging":
+                bat["time_left"] = now / rate * 3600
+            elif bat["status"] == "Charging" and full:
+                bat["time_left"] = max(full - now, 0) / rate * 3600
+        if full and design:
+            bat["health"] = 100 * full / design
+        bat["cycles"] = _int(_read(path + "/cycle_count")) or None  # 0: it doesn't count them
+        bat["watts"] = watts or None
+        temp = _int(_read(path + "/temp"))  # tenths of °C
+        bat["temp"] = temp / 10 if temp else None
+        return bat
     return None
 
 
@@ -1203,44 +1245,199 @@ def mac_read_wifi():
         _objc.objc_autoreleasePoolPop(pool)
 
 
-def mac_read_cpu_temp():
-    """Apple Silicon has no public temperature API, so there is no reading."""
+class SMCVersion(ctypes.Structure):  # the AppleSMC user client's structs, as smcFanControl and Stats copy them
+    _fields_ = [("major", U8), ("minor", U8), ("build", U8), ("reserved", U8), ("release", ctypes.c_uint16)]
+
+
+class SMCPLimit(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint16), ("length", ctypes.c_uint16), ("cpu", U32), ("gpu", U32), ("mem", U32)]
+
+
+class SMCKeyInfo(ctypes.Structure):
+    _fields_ = [("dataSize", U32), ("dataType", U32), ("dataAttributes", U8)]
+
+
+class SMCKeyData(ctypes.Structure):
+    _fields_ = [("key", U32), ("vers", SMCVersion), ("pLimitData", SMCPLimit), ("keyInfo", SMCKeyInfo),
+                ("result", U8), ("status", U8), ("data8", U8), ("data32", U32), ("bytes", U8 * 32)]
+
+
+SMC_CALL, SMC_READ, SMC_KEY_INFO = 2, 5, 9  # the user client's method, and its commands (in data8)
+_smc = []  # the connection to the SMC once opened, or None where it can't be
+_smc_keys = {}  # key -> (size, type), or None where the SMC hasn't the key
+
+
+def smc_read(key):
+    """One of the System Management Controller's readings, such as "F0Ac" (fan 0's speed), as a number;
+    None where this Mac hasn't it. Anyone may read them."""
+    if not _smc:
+        service = _iokit.IOServiceGetMatchingService(0, _iokit.IOServiceMatching(b"AppleSMC"))
+        conn = ctypes.c_uint()
+        opened = service and not _iokit.IOServiceOpen(service, _TASK, 0, ctypes.byref(conn))
+        if service:
+            _iokit.IOObjectRelease(service)
+        _smc.append(conn.value if opened else None)
+    if not _smc[0]:
+        return None
+
+    def call(command, size=0):
+        sent, got = SMCKeyData(key=struct.unpack(">I", key.encode())[0], data8=command), SMCKeyData()
+        sent.keyInfo.dataSize = size
+        length = ctypes.c_size_t(ctypes.sizeof(got))
+        if _iokit.IOConnectCallStructMethod(_smc[0], SMC_CALL, ctypes.byref(sent), ctypes.sizeof(sent),
+                                            ctypes.byref(got), ctypes.byref(length)) or got.result:
+            return None
+        return got
+    if key not in _smc_keys:
+        info = call(SMC_KEY_INFO)
+        _smc_keys[key] = info and (info.keyInfo.dataSize, struct.pack(">I", info.keyInfo.dataType).decode("latin-1"))
+    if not _smc_keys[key]:
+        return None
+    size, kind = _smc_keys[key]
+    got = call(SMC_READ, size)
+    if not got:
+        return None
+    data = bytes(got.bytes[:size])
+    if kind == "flt " and size == 4:
+        return struct.unpack("<f", data)[0]  # Apple silicon's: a float, in the chip's byte order
+    if kind == "fpe2" and size == 2:
+        return struct.unpack(">H", data)[0] / 4  # Intel Macs' fan speeds
+    if kind == "sp78" and size == 2:
+        return struct.unpack(">h", data)[0] / 256  # Intel Macs' temperatures
+    if kind in ("ui8 ", "ui16", "ui32"):
+        return int.from_bytes(data, "big")
     return None
 
 
-_battery_cache = [None, None]  # [when read, result]: pmset is a whole program, so ask every 30 s
+_hid = []  # the HID event system client, made once
+
+
+def mac_hid_temperatures():
+    """Apple silicon's temperature sensors: {name: °C}, such as "PMU tdie3" (the chip) or "NAND CH0 temp"
+    (the SSD). They are HID services giving temperature events; reading them takes some 50 ms."""
+    if not _hid:
+        client = _iokit.IOHIDEventSystemClientCreate(None)
+        if client:
+            matching = _cf.CFDictionaryCreateMutable(None, 0, *_CF_DICT_CALLBACKS)
+            for name, number in (("PrimaryUsagePage", 0xff00), ("PrimaryUsage", 5)):  # Apple's: temperature
+                key, value = cf_string(name), _cf.CFNumberCreate(None, CF_SINT64, ctypes.byref(ctypes.c_int64(number)))
+                _cf.CFDictionarySetValue(matching, key, value)
+                _cf.CFRelease(key)
+                _cf.CFRelease(value)
+            _iokit.IOHIDEventSystemClientSetMatching(client, matching)
+            _cf.CFRelease(matching)
+        _hid.append(client)
+    if not _hid[0]:
+        return {}
+    temps = {}
+    services = _iokit.IOHIDEventSystemClientCopyServices(_hid[0])
+    if not services:
+        return temps
+    product = cf_string("Product")
+    try:
+        for i in range(_cf.CFArrayGetCount(services)):
+            service = _cf.CFArrayGetValueAtIndex(services, i)
+            name_ref = _iokit.IOHIDServiceClientCopyProperty(service, product)
+            name = cf_to_py(name_ref)
+            if name_ref:
+                _cf.CFRelease(name_ref)
+            event = _iokit.IOHIDServiceClientCopyEvent(service, 15, 0, 0)  # kIOHIDEventTypeTemperature
+            if event:
+                value = _iokit.IOHIDEventGetFloatValue(event, 15 << 16)  # its temperature level field
+                _cf.CFRelease(event)
+                if isinstance(name, str) and 0 < value < 130:
+                    temps[name] = value
+    finally:
+        _cf.CFRelease(product)
+        _cf.CFRelease(services)
+    return temps
+
+
+THERMAL_STATES = ("Nominal", "Fair", "Serious", "Critical")  # NSProcessInfoThermalState
+
+
+def mac_thermal_state():
+    """macOS's own measure of how hot the Mac runs: from Serious it slows the processor down to cool it."""
+    if not _objc_calls.get("foundation"):
+        ctypes.CDLL("/System/Library/Frameworks/Foundation.framework/Foundation")
+        _objc_calls["foundation"] = True
+    pool = _objc.objc_autoreleasePoolPush()
+    try:
+        info = objc_send(ctypes.c_void_p, _objc.objc_getClass(b"NSProcessInfo"), b"processInfo")
+        state = objc_send(ctypes.c_long, info, b"thermalState") if info else -1
+    finally:
+        _objc.objc_autoreleasePoolPop(pool)
+    return THERMAL_STATES[state] if 0 <= state < len(THERMAL_STATES) else None
+
+
+# Apple silicon's sensors by name, for read_sensors' titles: its chip's dies, the GPU's, the SSD's, the battery's
+MAC_SENSOR_GROUPS = (("Processor", ("tdie", "ACC MTR", "SOC MTR")), ("Graphics", ("GPU MTR",)),
+                     ("SSD", ("NAND",)), ("Battery", ("battery", "Battery")))
+# Intel Macs': the SMC's keys for the same
+MAC_SMC_TEMPS = (("Processor", ("TC0P", "TC0D", "TC0E", "TC0F")), ("Graphics", ("TG0P", "TG0D")),
+                 ("Battery", ("TB0T",)))
+
+
+def mac_read_sensors():
+    """Like read_sensors: the temperature sensors (Apple silicon's, or the SMC's on Intel), the fans, the
+    whole Mac's power draw, and macOS's thermal state."""
+    out = {"temps": [], "fans": [], "power": [], "cpu": None, "thermal": mac_thermal_state()}
+    sensors = mac_hid_temperatures()
+    for title, marks in MAC_SENSOR_GROUPS:
+        values = [t for name, t in sensors.items() if any(mark in name for mark in marks)]
+        if values:
+            note = f"the hottest of {len(values)} sensors" if len(values) > 1 else ""
+            out["temps"].append((title, max(values), note))
+    if not out["temps"]:
+        for title, keys in MAC_SMC_TEMPS:
+            values = [t for t in map(smc_read, keys) if t and 0 < t < 130]
+            if values:
+                out["temps"].append((title, max(values), ""))
+    out["cpu"] = next((t for title, t, _ in out["temps"] if title == "Processor"), None)
+    fans = int(smc_read("FNum") or 0)
+    for i in range(fans):
+        rpm = smc_read(f"F{i}Ac")
+        if rpm is not None:
+            out["fans"].append((f"Fan {i + 1}" if fans > 1 else "Fan", round(rpm), smc_read(f"F{i}Mn"),
+                                smc_read(f"F{i}Mx")))
+    watts = smc_read("PSTR")  # the whole system's power, as the SMC measures it
+    if watts and 0 < watts < 1000:
+        out["power"].append(("Power", watts, "What the whole Mac draws now, from the wall or the battery"))
+    return out
+
+
+def mac_battery_from(props):
+    """read_battery's dict from AppleSmartBattery's properties."""
+    def signed(value):  # the registry keeps a negative current as its 64-bit two's complement
+        return value - (1 << 64) if isinstance(value, int) and value >= 1 << 63 else value
+    current, maximum = props.get("CurrentCapacity"), props.get("MaxCapacity")
+    if current is None or not maximum:
+        return None
+    # percents on Apple silicon (out of 100), mAh on Intel Macs
+    percent = round(100 * current / maximum)
+    plugged = props.get("ExternalConnected")
+    status = ("Charging" if props.get("IsCharging") else "Full" if props.get("FullyCharged")
+              else "Not charging" if plugged else "Discharging")
+    bat = {"percent": percent, "status": status}
+    minutes = props.get("AvgTimeToFull" if status == "Charging" else "AvgTimeToEmpty")
+    if status in ("Charging", "Discharging") and minutes and minutes < 65535:  # 65535: still working it out
+        bat["time_left"] = minutes * 60
+    design = props.get("DesignCapacity")
+    full = props.get("AppleRawMaxCapacity") or props.get("NominalChargeCapacity")
+    if design and full:
+        bat["health"] = 100 * full / design
+    bat["cycles"] = props.get("CycleCount")
+    volts, amps = props.get("Voltage"), signed(props.get("InstantAmperage", props.get("Amperage")))
+    if volts and amps:
+        bat["watts"] = abs(volts * amps) / 1e6  # mV × mA
+    if props.get("Temperature"):
+        bat["temp"] = props["Temperature"] / 100
+    return bat
 
 
 def mac_read_battery():
-    now = time.monotonic()
-    if _battery_cache[0] is None or now - _battery_cache[0] >= 30:
-        _battery_cache[:] = [now, mac_pmset_battery()]
-    return _battery_cache[1]
-
-
-def mac_pmset_battery():
-    """(percent, status) from pmset, or None without a battery."""
-    try:
-        out = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True,
-                             timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    # e.g. " -InternalBattery-0 (id=1234)	85%; discharging; 4:12 remaining present: true"
-    for line in out.splitlines():
-        if "InternalBattery" not in line or "%;" not in line:
-            continue
-        pct, state = line.split("%;", 1)
-        try:
-            cap = int(pct.split()[-1])
-        except (ValueError, IndexError):
-            continue
-        state = state.lower()
-        for key, status in (("discharging", "Discharging"), ("not charging", "Not charging"),
-                            ("charged", "Full"), ("charg", "Charging"), ("ac attached", "Not charging")):
-            if key in state:
-                return cap, status
-        return cap, "Unknown"
-    return None
+    batteries = io_services("AppleSmartBattery", io_properties)
+    return mac_battery_from(batteries[0]) if batteries else None
 
 
 def mac_read_uptime():
@@ -1336,8 +1533,13 @@ if IS_MAC:
             ("CFDataGetLength", ctypes.c_long, [_VP]), ("CFDataGetBytePtr", _VP, [_VP]),
             ("CFArrayGetCount", ctypes.c_long, [_VP]), ("CFArrayGetValueAtIndex", _VP, [_VP, ctypes.c_long]),
             ("CFDictionaryGetCount", ctypes.c_long, [_VP]),
-            ("CFDictionaryGetKeysAndValues", None, [_VP, _VP, _VP])):
+            ("CFDictionaryGetKeysAndValues", None, [_VP, _VP, _VP]),
+            ("CFNumberCreate", _VP, [_VP, ctypes.c_int, _VP]),
+            ("CFDictionaryCreateMutable", _VP, [_VP, ctypes.c_long, _VP, _VP]),
+            ("CFDictionarySetValue", None, [_VP, _VP, _VP])):
         getattr(_cf, fn).restype, getattr(_cf, fn).argtypes = res, args
+    _CF_DICT_CALLBACKS = [ctypes.addressof(ctypes.c_char.in_dll(_cf, name)) for name in
+                          ("kCFTypeDictionaryKeyCallBacks", "kCFTypeDictionaryValueCallBacks")]
     _CF_TYPES = {name: getattr(_cf, f"CF{name.capitalize()}GetTypeID")() for name in
                  ("string", "number", "boolean", "data", "array", "dictionary")}
     for fn, res, args in (
@@ -1350,7 +1552,17 @@ if IS_MAC:
             ("IORegistryEntryCreateCFProperty", _VP, [ctypes.c_uint, _VP, _VP, ctypes.c_uint32]),
             ("IORegistryEntryCreateCFProperties", ctypes.c_int,
              [ctypes.c_uint, ctypes.POINTER(_VP), _VP, ctypes.c_uint32]),
-            ("IORegistryEntrySearchCFProperty", _VP, [ctypes.c_uint, ctypes.c_char_p, _VP, _VP, ctypes.c_uint32])):
+            ("IORegistryEntrySearchCFProperty", _VP, [ctypes.c_uint, ctypes.c_char_p, _VP, _VP, ctypes.c_uint32]),
+            ("IOServiceOpen", ctypes.c_int, [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint32, _UINT_P]),
+            ("IOConnectCallStructMethod", ctypes.c_int,
+             [ctypes.c_uint, ctypes.c_uint32, _VP, ctypes.c_size_t, _VP, ctypes.POINTER(ctypes.c_size_t)]),
+            # the HID event system's, which Apple doesn't publish; Stats and macmon read the sensors this way
+            ("IOHIDEventSystemClientCreate", _VP, [_VP]),
+            ("IOHIDEventSystemClientSetMatching", ctypes.c_int, [_VP, _VP]),
+            ("IOHIDEventSystemClientCopyServices", _VP, [_VP]),
+            ("IOHIDServiceClientCopyProperty", _VP, [_VP, _VP]),
+            ("IOHIDServiceClientCopyEvent", _VP, [_VP, ctypes.c_int64, ctypes.c_int32, ctypes.c_int64]),
+            ("IOHIDEventGetFloatValue", ctypes.c_double, [_VP, ctypes.c_int32])):
         getattr(_iokit, fn).restype, getattr(_iokit, fn).argtypes = res, args
 
     read_cpu_times = mac_read_cpu_times
@@ -1369,7 +1581,7 @@ if IS_MAC:
     read_gateway = mac_read_gateway
     read_wifi = mac_read_wifi
     read_gpus = mac_read_gpus
-    read_cpu_temp = mac_read_cpu_temp
+    read_sensors = mac_read_sensors
     read_battery = mac_read_battery
     read_uptime = mac_read_uptime
     read_os_name = mac_read_os_name
@@ -1444,6 +1656,12 @@ def format_size(n, base=1000):
     if n >= 100 or text.endswith(".0"):
         text = f"{n:.0f}"
     return f"{text} {units[i]}"
+
+
+def format_duration(seconds):
+    """1 h 20 min, or 45 min."""
+    minutes = round(seconds / 60)
+    return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
 
 
 def format_ghz(hz):
@@ -2571,7 +2789,7 @@ class ResourceCard(Gtk.Box):
     them, a graph of the reading over time, then details. With two readings in the graph (such as in and
     out), each value at the top gets its line's coloured dot."""
 
-    def __init__(self, title, icon, values=1):
+    def __init__(self, title, icon, values=1, graph=True):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         for cls in ("card", "glass", "big-section"):
             self.add_css_class(cls)
@@ -2601,6 +2819,7 @@ class ResourceCard(Gtk.Box):
         self.scale.add_css_class("dim-label")
         overlay = Gtk.Overlay(child=self.graph, margin_top=4)
         overlay.add_overlay(self.scale)
+        overlay.set_visible(graph)
         self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
         for w in (head, self.sub, overlay, self.details):
             self.append(w)
@@ -3143,7 +3362,7 @@ class Sampler:
     """Takes the readings once a second, works out rates from how much each counter grew since the last
     time, and keeps the last hour of the graphed ones."""
 
-    GRAPHED = ("cpu", "mem", "gpu", "net_in", "net_out", "disk_read", "disk_write")
+    GRAPHED = ("cpu", "mem", "gpu", "net_in", "net_out", "disk_read", "disk_write", "battery")
 
     def __init__(self):
         self.history = {key: deque([None] * HISTORY, maxlen=HISTORY) for key in self.GRAPHED}
@@ -3159,6 +3378,8 @@ class Sampler:
         worker.add("wifi", 3, read_wifi, page="live")
         worker.add("link speeds", 30, lambda: read_link_speeds(self.prev["net"]))
         worker.add("graphics", 1 if IS_MAC else 2, read_gpus)  # Linux's may look through every app's files
+        worker.add("sensors", 5, read_sensors)  # some take tens of ms, as Apple silicon's
+        worker.add("battery", 10, read_battery)
         if IS_MAC:
             worker.add("port names", 60, mac_port_names)
         worker.start()
@@ -3224,6 +3445,10 @@ class Sampler:
         s["port_names"] = latest.get("port names") or {}
         s["gpus"] = latest.get("graphics") or []
         s["gpu"] = max((g["busy"] for g in s["gpus"]), default=None)  # the busiest's, for the graph
+        s["sensors"] = latest.get("sensors") or {}
+        s["temp"] = s["sensors"].get("cpu")
+        s["battery_info"] = latest.get("battery")
+        s["battery"] = s["battery_info"] and s["battery_info"]["percent"]
 
         disks = {}
         for name, (read, written, busy) in cur["disks"].items():
@@ -3239,8 +3464,6 @@ class Sampler:
             self.space = (cur["time"], _safe("volumes", read_volumes, [])
                           or _safe("disk space", disk_path_volume, []))
         s["volumes"] = self.space[1]
-        s["temp"] = read_cpu_temp()
-        s["battery"] = read_battery()
         s["uptime"] = read_uptime()
 
         # apps: their share of the whole processor since the last reading, grouped by name
@@ -3356,18 +3579,19 @@ class LivePage(Gtk.ScrolledWindow):
             self.disk.details.append(w)
         root.append(self.disk)
 
-        # --- small facts: temperature, battery
-        facts = Adw.PreferencesGroup(title="Right now")
-        facts.add_css_class("glass-list")
-        self.temp_row = Adw.ActionRow(title="CPU temperature", subtitle="—")
-        self.temp_row.add_prefix(Gtk.Image.new_from_icon_name("weather-clear-symbolic"))
-        facts.add(self.temp_row)
-        self.batt_row = None
-        if read_battery():
-            self.batt_row = Adw.ActionRow(title="Battery", subtitle="—")
-            self.batt_row.add_prefix(Gtk.Image.new_from_icon_name("battery-symbolic"))
-            facts.add(self.batt_row)
-        root.append(facts)
+        # --- battery: its charge over time, and how it is doing
+        self.battery = ResourceCard("Battery", "battery-symbolic")
+        self.battery_facts = Facts()
+        self.battery.details.append(self.battery_facts)
+        self.battery.set_visible(False)
+        root.append(self.battery)
+
+        # --- sensors: temperatures, fans and power draw
+        self.sensors = ResourceCard("Sensors", "pulse-temperature-symbolic", graph=False)
+        self.sensor_rows = RowList()
+        self.sensors.details.append(self.sensor_rows)
+        self.sensors.set_visible(False)
+        root.append(self.sensors)
 
         # --- top processes
         # an app's share of the whole processor, as on the Processor card; the tools people compare with
@@ -3422,12 +3646,57 @@ class LivePage(Gtk.ScrolledWindow):
                           f"Tasks running or waiting for a core, on average: {one:.2f} over the last minute, "
                           f"{five:.2f} over 5 minutes and {fifteen:.2f} over 15. More than {ncores} means some "
                           "had to wait."))
+        if s["temp"] is not None:
+            facts.append(("Temperature", f"{s['temp']:.0f} °C", "The processor's hottest sensor"))
         procs, threads = s["tasks"] or (None, None)
         if procs:
             facts.append(("Processes", f"{procs:,}"))
         if threads:
             facts.append(("Threads", f"{threads:,}"))
         return facts
+
+    def _show_battery(self, bat):
+        self.battery.set_visible(bool(bat))
+        if not bat:
+            return
+        self.battery.values[0].set_label(f"{bat['percent']}%")
+        left = bat.get("time_left")
+        self.battery.sub.set_label({
+            "Charging": "Charging" + (f", full in {format_duration(left)}" if left else ""),
+            "Discharging": "On battery" + (f", {format_duration(left)} left" if left else ""),
+            "Full": "Fully charged", "Not charging": "Plugged in, not charging"}.get(bat["status"], bat["status"]))
+        facts = []
+        if bat.get("health"):
+            facts.append(("Health", f"{bat['health']:.0f}%", "How much charge it holds now, against when it was new"))
+        if bat.get("cycles"):
+            facts.append(("Cycles", f"{bat['cycles']:,}", "How many times it has been used up and charged again, "
+                                                            "in all"))
+        if bat.get("watts"):
+            facts.append(("Power", f"{bat['watts']:.1f} W",
+                          "Going in" if bat["status"] == "Charging" else "Going out, to run the computer"))
+        if bat.get("temp"):
+            facts.append(("Temperature", f"{bat['temp']:.0f} °C"))
+        self.battery_facts.set(facts)
+
+    def _show_sensors(self, sensors):
+        rows = [(f"temp {i}", title, note, f"{temp:.0f} °C")
+                for i, (title, temp, note) in enumerate(sensors.get("temps", []))]
+        for i, (title, rpm, slowest, fastest) in enumerate(sensors.get("fans", [])):
+            span = (f"from {slowest:,.0f} to {fastest:,.0f} RPM" if slowest is not None and fastest
+                    else f"up to {fastest:,.0f} RPM" if fastest else "")
+            rows.append((f"fan {i}", title, span, "Stopped" if rpm == 0 else f"{rpm:,.0f} RPM"))
+        rows += [(f"power {i}", title, note, f"{watts:.1f} W")
+                 for i, (title, watts, note) in enumerate(sensors.get("power", []))]
+        thermal = sensors.get("thermal")
+        self.sensors.set_visible(bool(rows or thermal))
+        self.sensor_rows.sync(rows)
+        cpu = sensors.get("cpu")
+        self.sensors.values[0].set_label(f"{cpu:.0f} °C" if cpu is not None else "")
+        if thermal:
+            self.sensors.sub.set_label(f"macOS's thermal state: {thermal}" + (
+                ", so it slows the processor down to cool it" if thermal in ("Serious", "Critical") else ""))
+        else:
+            self.sensors.sub.set_label("Temperatures, fans and power")
 
     @staticmethod
     def _gpu_facts(gpu):
@@ -3500,6 +3769,8 @@ class LivePage(Gtk.ScrolledWindow):
         self.mem.show_graph([recent("mem", False)])
         if self.gpu.get_visible():
             self.gpu.show_graph([recent("gpu", False)])
+        if self.battery.get_visible():
+            self.battery.show_graph([recent("battery", False)])
         for card, keys in ((self.net, ("net_in", "net_out")), (self.disk, ("disk_read", "disk_write"))):
             series = [recent(key, True) for key in keys]
             top = graph_top(max((v for values in series for v in values if v is not None), default=0))
@@ -3614,15 +3885,9 @@ class LivePage(Gtk.ScrolledWindow):
                                        f"of {human_bytes(total, base=DISK_UNIT)}", f"{share * 100:.0f}%", share))
         self.volumes.sync(items)
 
-        # Temperature and battery
-        t = s["temp"]
-        if t is None:
-            self.temp_row.set_subtitle("Not available on this machine")
-        else:
-            mood = "cool" if t < 60 else "warm" if t < 80 else "hot!"
-            self.temp_row.set_subtitle(f"{t:.0f} °C — {mood}")
-        if self.batt_row and s["battery"]:
-            self.batt_row.set_subtitle(f"{s['battery'][0]}% · {s['battery'][1]}")
+        # Battery and sensors
+        self._show_battery(s["battery_info"])
+        self._show_sensors(s["sensors"])
 
         # Busiest apps
         top = s["apps"][:len(self.proc_rows)]
