@@ -130,6 +130,45 @@ def read_meminfo():
     return info
 
 
+CACHE_NOTE = "Files kept in memory so they open faster, given back as soon as apps need the room"
+
+
+def memory_parts(mi):
+    """What memory holds, from read_meminfo's numbers: [(name, bytes, what it is)]; the rest is free.
+    The parts in use add up to the Memory card's "in use"."""
+    if "Wired" in mi:  # macOS: as Activity Monitor splits it
+        return [("App", mi["App"], "Memory apps are using"),
+                ("Wired", mi["Wired"], "Memory the system keeps for itself, which can't be compressed or swapped"),
+                ("Compressed", mi["Compressed"], "Memory apps haven't used lately, squeezed to make room"),
+                ("Cached files", mi["Cached files"], CACHE_NOTE)]
+    total, available = mi.get("MemTotal", 0), mi.get("MemAvailable", 0)
+    return [("In use", total - available, "Memory apps and the system are using"),
+            ("Cache", max(available - mi.get("MemFree", 0), 0), CACHE_NOTE)]
+
+
+def read_memory_pressure():
+    """How short of memory the computer is, as (value, explanation); None where the kernel doesn't say
+    (before Linux 4.20, or with pressure stall information turned off)."""
+    line = (_read(f"{PROCFS}/pressure/memory") or "").partition("\n")[0]  # "some avg10=0.00 avg60=0.00 …"
+    avg = dict(part.split("=", 1) for part in line.split()[1:] if "=" in part)
+    try:
+        ten, sixty = float(avg["avg10"]), float(avg.get("avg60", 0))
+    except (KeyError, ValueError):
+        return None
+    return (f"{ten:.0f}%", f"The share of time some app had to wait for memory: {ten:.1f}% over the last "
+                           f"10 seconds, {sixty:.1f}% over the last minute")
+
+
+def read_swap_bytes():
+    """Bytes read back from swap and written out to it since the computer started: (in, out)."""
+    pages = {}
+    for line in (_read(f"{PROCFS}/vmstat") or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("pswpin", "pswpout"):
+            pages[key] = _int(value) or 0
+    return pages.get("pswpin", 0) * PAGE, pages.get("pswpout", 0) * PAGE
+
+
 _net_kinds = {}  # interface -> what it is; asked again every minute, as adapters come and go
 _net_kinds_at = [0.0]
 
@@ -531,19 +570,43 @@ def mac_read_task_counts():
     return load[0], load[1]
 
 
-def mac_read_meminfo():
-    """Memory and swap in bytes, under the /proc/meminfo names that the Sampler uses."""
+def mac_vm_statistics():
     vm = VMStatistics64()
     count = ctypes.c_uint(ctypes.sizeof(vm) // ctypes.sizeof(ctypes.c_int))  # HOST_VM_INFO64_COUNT
     if _libc.host_statistics64(_HOST, HOST_VM_INFO64, ctypes.byref(vm), ctypes.byref(count)):
         raise OSError("host_statistics64 failed")
+    return vm
+
+
+def mac_read_meminfo():
+    """Memory and swap in bytes, under the /proc/meminfo names that the Sampler uses, and the parts of
+    Activity Monitor's "Memory Used" (App, Wired, Compressed) and its "Cached files"."""
+    vm = mac_vm_statistics()
     total = mac_sysctl("hw.memsize", ctypes.c_uint64()).value
-    # Activity Monitor's "Memory Used": app memory (anonymous minus purgeable) + wired + compressed
-    used = (vm.internal_page_count - vm.purgeable_count + vm.wire_count
-            + vm.compressor_page_count) * _VM_PAGE
+    app = max(vm.internal_page_count - vm.purgeable_count, 0) * _VM_PAGE  # anonymous memory, less purgeable
+    wired, compressed = vm.wire_count * _VM_PAGE, vm.compressor_page_count * _VM_PAGE
+    used = app + wired + compressed
     swap = mac_sysctl("vm.swapusage", XswUsage())
     return {"MemTotal": total, "MemAvailable": max(total - used, 0),
-            "SwapTotal": swap.xsu_total, "SwapFree": swap.xsu_avail}
+            "SwapTotal": swap.xsu_total, "SwapFree": swap.xsu_avail,
+            "App": app, "Wired": wired, "Compressed": compressed,
+            "Cached files": min((vm.external_page_count + vm.purgeable_count) * _VM_PAGE, max(total - used, 0))}
+
+
+MAC_PRESSURE = {1: "Normal", 2: "Warning", 4: "Critical"}  # kern.memorystatus_vm_pressure_level
+
+
+def mac_read_memory_pressure():
+    level = mac_sysctl("kern.memorystatus_vm_pressure_level", ctypes.c_int()).value
+    return (MAC_PRESSURE.get(level, str(level)),
+            "macOS's own reading: Normal; Warning when it asks apps to give memory back; Critical when "
+            "memory is running out")
+
+
+def mac_read_swap_bytes():
+    """Like read_swap_bytes: the compressor's pages read back from swap and written out to it."""
+    vm = mac_vm_statistics()
+    return vm.swapins * _VM_PAGE, vm.swapouts * _VM_PAGE
 
 
 _if_names = {}  # interface index -> name
@@ -775,6 +838,8 @@ if IS_MAC:
     read_smt = mac_read_smt
     read_task_counts = mac_read_task_counts
     read_meminfo = mac_read_meminfo
+    read_memory_pressure = mac_read_memory_pressure
+    read_swap_bytes = mac_read_swap_bytes
     read_interfaces = mac_read_interfaces
     read_cpu_temp = mac_read_cpu_temp
     read_battery = mac_read_battery
@@ -2068,17 +2133,21 @@ class Facts(Gtk.FlowBox):
         super().__init__(selection_mode=Gtk.SelectionMode.NONE, column_spacing=22, row_spacing=8,
                          min_children_per_line=2, max_children_per_line=8)
         self.add_css_class("facts")
-        self.cells = []  # (caption, value) labels
+        self.keys, self.cells = [], []  # captions; (box, value label) for each
 
     def set(self, items):
-        """items: (caption, value) or (caption, value, tooltip) for each reading, in order."""
-        if [cell[0].get_label() for cell in self.cells] != [item[0] for item in items]:
+        """items: (caption, value[, tooltip[, colour]]) for each reading, in order. A colour ("#rrggbb")
+        puts a dot of it before the caption, to tell a StackBar's parts apart."""
+        if [item[0] for item in items] != self.keys:
             while self.get_first_child():
                 self.remove(self.get_first_child())
-            self.cells = []
+            self.keys, self.cells = [item[0] for item in items], []
             for item in items:
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-                caption = Gtk.Label(label=item[0], xalign=0)
+                text = GLib.markup_escape_text(item[0])
+                colour = item[3] if len(item) > 3 else None
+                caption = Gtk.Label(xalign=0, use_markup=True,
+                                    label=f'<span foreground="{colour}">●</span> {text}' if colour else text)
                 caption.add_css_class("caption")
                 caption.add_css_class("dim-label")
                 value = Gtk.Label(xalign=0)
@@ -2087,11 +2156,51 @@ class Facts(Gtk.FlowBox):
                 box.append(value)
                 self.append(box)
                 box.get_parent().set_focusable(False)  # nothing to do there: Tab goes past
-                self.cells.append((caption, value))
-        for (caption, value), item in zip(self.cells, items):
+                self.cells.append((box, value))
+        for (box, value), item in zip(self.cells, items):
             value.set_label(item[1])
-            caption.get_parent().set_tooltip_text(item[2] if len(item) > 2 else None)
+            box.set_tooltip_text(item[2] if len(item) > 2 else None)
         self.set_visible(bool(items))
+
+
+def hex_rgb(colour):
+    """"#rrggbb" as cairo's (red, green, blue), each from 0 to 1."""
+    return tuple(int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+# the colours of what memory holds, on the Memory card's bar and its legend
+PART_COLOURS = {"App": "#7c5cff", "In use": "#7c5cff", "Wired": "#ed4a99", "Compressed": "#f5a524",
+                "Cached files": "#20b8a5", "Cache": "#20b8a5"}
+
+
+class StackBar(Gtk.DrawingArea):
+    """A rounded bar split into coloured parts, such as what memory holds; what's left stays empty."""
+
+    def __init__(self):
+        super().__init__(content_height=10, hexpand=True)
+        self.parts = []  # (share of the whole, "#rrggbb")
+        self.set_draw_func(self._draw)
+
+    def show(self, parts):
+        self.parts = parts
+        self.queue_draw()
+
+    def _draw(self, area, cr, w, h):
+        r = h / 2
+        cr.arc(r, r, r, math.pi / 2, 3 * math.pi / 2)
+        cr.arc(w - r, r, r, -math.pi / 2, math.pi / 2)
+        cr.close_path()
+        color = self.get_color()
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.12)  # the empty trough
+        cr.fill_preserve()
+        cr.clip()
+        x = 0.0
+        for share, colour in self.parts:
+            width = min(max(share, 0), 1) * w
+            cr.rectangle(x, 0, width, h)
+            cr.set_source_rgb(*hex_rgb(colour))
+            cr.fill()
+            x += width
 
 
 class RowList(Gtk.Box):
@@ -2511,7 +2620,7 @@ class Sampler:
     @staticmethod
     def _counters():
         return {"time": time.monotonic(), "cpu": read_cpu_times(), "net": read_interfaces(),
-                "procs": read_processes()}
+                "procs": read_processes(), "swap": _safe("swap traffic", read_swap_bytes, (0, 0))}
 
     def read(self):
         """This second's readings, as a dict."""
@@ -2541,6 +2650,10 @@ class Sampler:
         s["mem"] = 100 * s["mem_used"] / total
         s["swap_total"] = mi.get("SwapTotal", 0)
         s["swap_used"] = s["swap_total"] - mi.get("SwapFree", 0)
+        s["mem_parts"] = memory_parts(mi)
+        s["mem_free"] = max(total - sum(part[1] for part in s["mem_parts"]), 0)
+        s["pressure"] = _safe("memory pressure", read_memory_pressure, None)
+        s["swap_in"], s["swap_out"] = (max(c - p, 0) / dt for p, c in zip(prev["swap"], cur["swap"]))
 
         nets = {}
         for name, (rx, tx, kind) in cur["net"].items():
@@ -2633,10 +2746,15 @@ class LivePage(Gtk.ScrolledWindow):
         self.core_bars = []
         root.append(self.cpu)
 
-        # --- memory, with swap under it
+        # --- memory: what it holds and how short it is, with swap under it
         self.mem = ResourceCard("Memory", "media-flash-symbolic")
+        self.mem_bar = StackBar()
+        self.mem_facts = Facts()
         self.swap = InfoRow(bar=True)
-        self.mem.details.append(self.swap)
+        self.swap.set_tooltip_text("Swap is disk space for memory that apps haven't used lately. "
+                                   "Writing out to it all the time means memory is short.")
+        for w in (self.mem_bar, self.mem_facts, self.swap):
+            self.mem.details.append(w)
         root.append(self.mem)
 
         # --- network: received and sent
@@ -2780,12 +2898,24 @@ class LivePage(Gtk.ScrolledWindow):
         for bar, u in zip(self.core_bars, cores):
             bar.set_value(u / 100)
 
-        # Memory and swap
+        # Memory: what it holds, then swap
         self.mem.values[0].set_label(f"{s['mem']:.0f}%")
         self.mem.sub.set_label(f"{human_bytes(s['mem_used'])} of {human_bytes(s['mem_total'])} in use")
+        parts = s["mem_parts"]
+        self.mem_bar.show([(size / s["mem_total"], PART_COLOURS.get(name, "#8a8fa8")) for name, size, _ in parts])
+        facts = [(name, human_bytes(size), note, PART_COLOURS.get(name, "#8a8fa8")) for name, size, note in parts]
+        facts.append(("Free", human_bytes(s["mem_free"]), "Memory nothing is using"))
+        if s["pressure"]:
+            facts.append(("Pressure", *s["pressure"]))
+        self.mem_facts.set(facts)
+        traffic = (f"{human_bytes(s['swap_in'], True)} read back, {human_bytes(s['swap_out'], True)} "
+                   "written out")
         if s["swap_total"]:
-            self.swap.set("Swap", f"{human_bytes(s['swap_used'])} of {human_bytes(s['swap_total'])} in use",
+            self.swap.set("Swap", f"{human_bytes(s['swap_used'])} of {human_bytes(s['swap_total'])} in use · "
+                                  f"{traffic}",
                           f"{100 * s['swap_used'] / s['swap_total']:.0f}%", s["swap_used"] / s["swap_total"])
+        elif IS_MAC:  # macOS makes swap files only when it needs them
+            self.swap.set("Swap", "None in use: macOS adds swap when memory runs short", "", 0)
         else:
             self.swap.set("Swap", "Off: no swap configured", "", 0)
 
