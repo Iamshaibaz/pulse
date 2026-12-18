@@ -3457,8 +3457,10 @@ class AppTraffic:
         now, totals = time.monotonic(), {}
         text = _run("/usr/bin/nettop", "-P", "-L", "1", "-x", "-J", "bytes_in,bytes_out", timeout=10)
         for line in text.splitlines()[1:]:
-            name_pid, _, rest = line.partition(",")  # "Google Chrome H.1234,5678,910,"
-            pid, received, sent = name_pid.rpartition(".")[2], *rest.split(",")[:2]
+            fields = line.split(",")  # "Google Chrome H.1234,5678,910,"
+            if len(fields) < 3:
+                continue
+            pid, received, sent = fields[0].rpartition(".")[2], fields[1], fields[2]
             if pid.isdigit() and received.isdigit() and sent.isdigit():
                 totals[int(pid)] = (int(received), int(sent))
         then, before = self.prev
