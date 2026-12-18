@@ -56,17 +56,69 @@ SETTINGS_FILE = os.path.join(GLib.get_user_config_dir(), APP_ID, "settings.json"
 
 # ---------------------------------------------------------------- data readers
 def read_cpu_times():
-    """Return list of (idle, total) for overall CPU then each core."""
+    """Clock ticks since boot, for all cores together and then each: [(idle, total, user, system, I/O wait,
+    steal)]. Idle includes I/O wait; user includes nice; system includes the time on interrupts."""
     out = []
     with open("/proc/stat") as f:
         for line in f:
             if not line.startswith("cpu"):
                 break
-            parts = line.split()
-            vals = list(map(int, parts[1:]))
-            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-            out.append((idle, sum(vals)))
+            user, nice, system, idle, iowait, irq, softirq, steal = ([int(v) for v in line.split()[1:9]] + [0] * 8)[:8]
+            # guest time is counted in user time already, so it isn't added again
+            out.append((idle + iowait, user + nice + system + idle + iowait + irq + softirq + steal,
+                        user + nice, system + irq + softirq, iowait, steal))
     return out
+
+
+_freq_files = []  # each core's cpufreq file, found once
+
+
+def read_cpu_clock():
+    """The cores' clock now, in Hz: (average, fastest), or None where Linux doesn't say (some virtual
+    machines)."""
+    if not _freq_files:
+        _freq_files.extend(glob.glob(f"{SYSFS}/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq") or [""])
+    khz = [k for k in (_int(_read(path)) for path in _freq_files if path) if k]
+    return (sum(khz) / len(khz) * 1000, max(khz) * 1000) if khz else None
+
+
+def read_core_kinds():
+    """For processors with two kinds of core, "P" (performance) or "E" (efficiency) for each CPU in
+    /proc/stat's order; otherwise None. Intel lists its hybrid processors' cores apart; ARM ones tell each
+    core's capacity, the smallest being the efficiency cores."""
+    base = f"{SYSFS}/devices/system/cpu"
+    online = sorted(_cpulist(_read(f"{base}/online")))  # /proc/stat lists these, in this order
+    perf = _cpulist(_read(f"{SYSFS}/devices/cpu_core/cpus"))
+    eff = _cpulist(_read(f"{SYSFS}/devices/cpu_atom/cpus"))
+    if perf and eff:
+        return ["P" if i in perf else "E" if i in eff else None for i in online]
+    caps = [_int(_read(f"{base}/cpu{i}/cpu_capacity")) for i in online]
+    if caps and all(caps) and len(set(caps)) > 1:
+        return ["E" if c == min(caps) else "P" for c in caps]
+    return None
+
+
+def read_smt():
+    """Whether cores run two threads each (Hyper-Threading, SMT)."""
+    siblings = _read(f"{SYSFS}/devices/system/cpu/cpu0/topology/thread_siblings_list") or ""
+    return "," in siblings or "-" in siblings
+
+
+def read_task_counts():
+    """(processes, threads) on the computer now."""
+    procs = sum(1 for d in os.listdir(PROCFS) if d.isdigit())
+    loadavg = (_read(f"{PROCFS}/loadavg") or "").split()  # "0.52 0.58 0.59 3/1012 12345"
+    threads = _int(loadavg[3].partition("/")[2]) if len(loadavg) > 3 else None
+    return procs, threads
+
+
+def read_load():
+    """How many tasks were running or waiting for a core, on average over the last 1, 5 and 15 minutes;
+    None where the system doesn't say."""
+    try:
+        return os.getloadavg()
+    except OSError:
+        return None
 
 
 def read_meminfo():
@@ -334,7 +386,8 @@ def mac_sysctl(name, buf):
 
 
 def mac_read_cpu_times():
-    """Return list of (idle, total) for overall CPU then each core."""
+    """Like read_cpu_times: [(idle, total, user, system, I/O wait, steal)] for all cores, then each.
+    macOS doesn't count I/O wait or steal: they stay 0."""
     ncpu, count = ctypes.c_uint(), ctypes.c_uint()
     ticks = ctypes.POINTER(ctypes.c_uint)()
     if _libc.host_processor_info(_HOST, PROCESSOR_CPU_LOAD_INFO, ctypes.byref(ncpu),
@@ -344,12 +397,138 @@ def mac_read_cpu_times():
         cores = []
         for i in range(ncpu.value):
             user, system, idle, nice = ticks[i * CPU_STATE_MAX:(i + 1) * CPU_STATE_MAX]
-            cores.append((idle, user + system + idle + nice))
+            cores.append((idle, user + system + idle + nice, user + nice, system, 0, 0))
     finally:
         # the kernel maps a new array into our memory on every call: hand it back
         _libc.vm_deallocate(_TASK, ctypes.cast(ticks, ctypes.c_void_p).value,
                             count.value * ctypes.sizeof(ctypes.c_int))
-    return [(sum(c[0] for c in cores), sum(c[1] for c in cores))] + cores
+    return [tuple(map(sum, zip(*cores)))] + cores
+
+
+# --- CoreFoundation and IOKit: the I/O Registry tells what the kernel's other calls don't, such as each
+# disk's traffic, the GPU's use, the battery and which cores are which
+CF_UTF8 = 0x08000100  # kCFStringEncodingUTF8
+CF_SINT64, CF_FLOAT64 = 4, 6  # kCFNumberSInt64Type, kCFNumberFloat64Type
+IO_SEARCH_CHILDREN, IO_SEARCH_PARENTS = 1, 3  # kIORegistryIterateRecursively, and | kIORegistryIterateParents
+
+
+def cf_string(text):
+    """A new CFString, which the caller releases."""
+    return _cf.CFStringCreateWithCString(None, text.encode(), CF_UTF8)
+
+
+def cf_to_py(ref):
+    """A CoreFoundation value as str, int, float, bool, bytes, list or dict; None for other kinds."""
+    if not ref:
+        return None
+    kind = _cf.CFGetTypeID(ref)
+    if kind == _CF_TYPES["string"]:
+        size = _cf.CFStringGetMaximumSizeForEncoding(_cf.CFStringGetLength(ref), CF_UTF8) + 1
+        buf = ctypes.create_string_buffer(size)
+        return buf.value.decode(errors="replace") if _cf.CFStringGetCString(ref, buf, size, CF_UTF8) else ""
+    if kind == _CF_TYPES["number"]:
+        floating = _cf.CFNumberIsFloatType(ref)
+        value = ctypes.c_double() if floating else ctypes.c_int64()
+        _cf.CFNumberGetValue(ref, CF_FLOAT64 if floating else CF_SINT64, ctypes.byref(value))
+        return value.value
+    if kind == _CF_TYPES["boolean"]:
+        return bool(_cf.CFBooleanGetValue(ref))
+    if kind == _CF_TYPES["data"]:
+        return ctypes.string_at(_cf.CFDataGetBytePtr(ref), _cf.CFDataGetLength(ref))
+    if kind == _CF_TYPES["array"]:
+        return [cf_to_py(_cf.CFArrayGetValueAtIndex(ref, i)) for i in range(_cf.CFArrayGetCount(ref))]
+    if kind == _CF_TYPES["dictionary"]:
+        n = _cf.CFDictionaryGetCount(ref)
+        keys, values = (ctypes.c_void_p * n)(), (ctypes.c_void_p * n)()
+        _cf.CFDictionaryGetKeysAndValues(ref, keys, values)
+        return {cf_to_py(k): cf_to_py(v) for k, v in zip(keys, values)}
+    return None
+
+
+def io_property(entry, key, search=0):
+    """One property of an I/O Registry entry, as Python; with search, the first found in the entry or its
+    children (IO_SEARCH_CHILDREN) or parents (IO_SEARCH_PARENTS)."""
+    name = cf_string(key)
+    try:
+        ref = (_iokit.IORegistryEntrySearchCFProperty(entry, b"IOService", name, None, search) if search
+               else _iokit.IORegistryEntryCreateCFProperty(entry, name, None, 0))
+    finally:
+        _cf.CFRelease(name)
+    if not ref:
+        return None
+    try:
+        return cf_to_py(ref)
+    finally:
+        _cf.CFRelease(ref)
+
+
+def io_properties(entry):
+    """All of an I/O Registry entry's properties, as a dict."""
+    props = ctypes.c_void_p()
+    if _iokit.IORegistryEntryCreateCFProperties(entry, ctypes.byref(props), None, 0) or not props.value:
+        return {}
+    try:
+        return cf_to_py(props.value) or {}
+    finally:
+        _cf.CFRelease(props.value)
+
+
+def io_each(iterator, read):
+    """read(entry) for each entry an I/O Kit iterator gives, releasing them and the iterator."""
+    out = []
+    try:
+        while True:
+            entry = _iokit.IOIteratorNext(iterator)
+            if not entry:
+                return out
+            try:
+                out.append(read(entry))
+            finally:
+                _iokit.IOObjectRelease(entry)
+    finally:
+        _iokit.IOObjectRelease(iterator)
+
+
+def io_services(class_name, read):
+    """read(service) for each I/O Registry service of a class, such as "IOBlockStorageDriver"."""
+    iterator = ctypes.c_uint()
+    # IOServiceGetMatchingServices consumes the matching dictionary, so it isn't released here
+    if _iokit.IOServiceGetMatchingServices(0, _iokit.IOServiceMatching(class_name.encode()),
+                                           ctypes.byref(iterator)):
+        return []
+    return io_each(iterator.value, read)
+
+
+def mac_read_core_kinds():
+    """"P" or "E" for each core, as read_core_kinds: the device tree has a node for each (cpu0, cpu1…)
+    saying its cluster's type. None on Intel Macs, which have one kind."""
+    cpus = _iokit.IORegistryEntryFromPath(0, b"IODeviceTree:/cpus")
+    if not cpus:
+        return None
+    try:
+        iterator = ctypes.c_uint()
+        if _iokit.IORegistryEntryGetChildIterator(cpus, b"IODeviceTree", ctypes.byref(iterator)):
+            return None
+        found = io_each(iterator.value, lambda c: (io_property(c, "logical-cpu-id"), io_property(c, "cluster-type")))
+    finally:
+        _iokit.IOObjectRelease(cpus)
+    kinds = {n: kind[:1].decode() for n, kind in found if isinstance(n, int) and isinstance(kind, bytes)}
+    if len(set(kinds.values())) < 2 or not set(kinds.values()) <= {"P", "E"}:
+        return None
+    return [kinds.get(i) for i in range(max(kinds) + 1)]
+
+
+def mac_read_smt():
+    return mac_sysctl("hw.logicalcpu", ctypes.c_int()).value > mac_sysctl("hw.physicalcpu", ctypes.c_int()).value
+
+
+def mac_read_task_counts():
+    """(processes, threads), as top's header counts them: from the kernel's default processor set."""
+    load = (ctypes.c_int * 4)()  # struct processor_set_load_info: tasks, threads, load, mach factor
+    count = ctypes.c_uint(4)
+    if _libc.processor_set_statistics(_PSET, PROCESSOR_SET_LOAD_INFO, load, ctypes.byref(count)):
+        return None, None
+    return load[0], load[1]
 
 
 def mac_read_meminfo():
@@ -551,8 +730,50 @@ if IS_MAC:
     # ticks per second of process CPU times: 24 MHz on Apple Silicon, 1 GHz (ns) on Intel. Not
     # mach_timebase_info, which says 1/1 under Rosetta although the times stay in 24 MHz ticks.
     _TB_HZ = mac_sysctl("hw.tbfrequency", ctypes.c_uint64()).value
+    _libc.processor_set_default.argtypes = [ctypes.c_uint, _UINT_P]
+    _libc.processor_set_statistics.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, _UINT_P]
+    PROCESSOR_SET_LOAD_INFO = 4  # <mach/processor_info.h>
+    _pset = ctypes.c_uint()
+    _libc.processor_set_default(_HOST, ctypes.byref(_pset))  # its name port, which anyone may ask
+    _PSET = _pset.value
+
+    _VP = ctypes.c_void_p
+    _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    for fn, res, args in (
+            ("CFRelease", None, [_VP]), ("CFGetTypeID", ctypes.c_ulong, [_VP]),
+            ("CFStringCreateWithCString", _VP, [_VP, ctypes.c_char_p, ctypes.c_uint32]),
+            ("CFStringGetLength", ctypes.c_long, [_VP]),
+            ("CFStringGetMaximumSizeForEncoding", ctypes.c_long, [ctypes.c_long, ctypes.c_uint32]),
+            ("CFStringGetCString", ctypes.c_bool, [_VP, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]),
+            ("CFNumberIsFloatType", ctypes.c_bool, [_VP]),
+            ("CFNumberGetValue", ctypes.c_bool, [_VP, ctypes.c_int, _VP]),
+            ("CFBooleanGetValue", ctypes.c_bool, [_VP]),
+            ("CFDataGetLength", ctypes.c_long, [_VP]), ("CFDataGetBytePtr", _VP, [_VP]),
+            ("CFArrayGetCount", ctypes.c_long, [_VP]), ("CFArrayGetValueAtIndex", _VP, [_VP, ctypes.c_long]),
+            ("CFDictionaryGetCount", ctypes.c_long, [_VP]),
+            ("CFDictionaryGetKeysAndValues", None, [_VP, _VP, _VP])):
+        getattr(_cf, fn).restype, getattr(_cf, fn).argtypes = res, args
+    _CF_TYPES = {name: getattr(_cf, f"CF{name.capitalize()}GetTypeID")() for name in
+                 ("string", "number", "boolean", "data", "array", "dictionary")}
+    for fn, res, args in (
+            ("IOServiceMatching", _VP, [ctypes.c_char_p]),
+            ("IOServiceGetMatchingServices", ctypes.c_int, [ctypes.c_uint, _VP, _UINT_P]),
+            ("IOServiceGetMatchingService", ctypes.c_uint, [ctypes.c_uint, _VP]),
+            ("IOIteratorNext", ctypes.c_uint, [ctypes.c_uint]), ("IOObjectRelease", ctypes.c_int, [ctypes.c_uint]),
+            ("IORegistryEntryFromPath", ctypes.c_uint, [ctypes.c_uint, ctypes.c_char_p]),
+            ("IORegistryEntryGetChildIterator", ctypes.c_int, [ctypes.c_uint, ctypes.c_char_p, _UINT_P]),
+            ("IORegistryEntryCreateCFProperty", _VP, [ctypes.c_uint, _VP, _VP, ctypes.c_uint32]),
+            ("IORegistryEntryCreateCFProperties", ctypes.c_int,
+             [ctypes.c_uint, ctypes.POINTER(_VP), _VP, ctypes.c_uint32]),
+            ("IORegistryEntrySearchCFProperty", _VP, [ctypes.c_uint, ctypes.c_char_p, _VP, _VP, ctypes.c_uint32])):
+        getattr(_iokit, fn).restype, getattr(_iokit, fn).argtypes = res, args
 
     read_cpu_times = mac_read_cpu_times
+    read_cpu_clock = lambda: None  # noqa: E731 - only powermetrics, as root, can tell on a Mac
+    read_core_kinds = mac_read_core_kinds
+    read_smt = mac_read_smt
+    read_task_counts = mac_read_task_counts
     read_meminfo = mac_read_meminfo
     read_interfaces = mac_read_interfaces
     read_cpu_temp = mac_read_cpu_temp
@@ -1839,6 +2060,40 @@ class InfoRow(Gtk.Box):
             self.bar.set_value(min(max(level or 0, 0), 1))
 
 
+class Facts(Gtk.FlowBox):
+    """Small readings side by side, each a caption over its value, wrapping onto more lines when the card
+    is narrow."""
+
+    def __init__(self):
+        super().__init__(selection_mode=Gtk.SelectionMode.NONE, column_spacing=22, row_spacing=8,
+                         min_children_per_line=2, max_children_per_line=8)
+        self.add_css_class("facts")
+        self.cells = []  # (caption, value) labels
+
+    def set(self, items):
+        """items: (caption, value) or (caption, value, tooltip) for each reading, in order."""
+        if [cell[0].get_label() for cell in self.cells] != [item[0] for item in items]:
+            while self.get_first_child():
+                self.remove(self.get_first_child())
+            self.cells = []
+            for item in items:
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                caption = Gtk.Label(label=item[0], xalign=0)
+                caption.add_css_class("caption")
+                caption.add_css_class("dim-label")
+                value = Gtk.Label(xalign=0)
+                value.add_css_class("numeric")
+                box.append(caption)
+                box.append(value)
+                self.append(box)
+                box.get_parent().set_focusable(False)  # nothing to do there: Tab goes past
+                self.cells.append((caption, value))
+        for (caption, value), item in zip(self.cells, items):
+            value.set_label(item[1])
+            caption.get_parent().set_tooltip_text(item[2] if len(item) > 2 else None)
+        self.set_visible(bool(items))
+
+
 class RowList(Gtk.Box):
     """InfoRows for a list that changes, such as the disks or the network connections: rows are kept by
     key, so a row that stays only gets its new text."""
@@ -2270,6 +2525,15 @@ class Sampler:
             total = ct - pt
             usages.append(0.0 if total <= 0 else 100 * (1 - (ci - pi) / total))
         s["cpu"], s["cores"] = usages[0], usages[1:]
+        # where the time went: running apps (user), the kernel (system), waiting for disks, or taken by the
+        # host of this virtual machine (steal)
+        a, b = prev["cpu"][0], cur["cpu"][0]
+        span = max(b[1] - a[1], 1)
+        s["cpu_user"], s["cpu_system"], s["cpu_iowait"], s["cpu_steal"] = (
+            max(b[i] - a[i], 0) * 100 / span for i in (2, 3, 4, 5))
+        s["clock"] = read_cpu_clock()
+        s["load"] = read_load()
+        s["tasks"] = read_task_counts()
 
         mi = read_meminfo()
         s["mem_total"] = total = mi.get("MemTotal", 1)
@@ -2324,6 +2588,10 @@ class LivePage(Gtk.ScrolledWindow):
         self.history = None
         self.os_name = read_os_name()
         self.cpu_model = read_cpu_model()
+        kinds = _safe("kinds of core", read_core_kinds, None)
+        self.core_kinds = kinds if kinds and None not in kinds else None  # "P" or "E" for each, if hybrid
+        self.smt = _safe("threads per core", read_smt, False)
+        self.saw_steal = False
 
         # --- hero: the computer's name, its system and uptime; and how far back the graphs go
         hero = Gtk.Box(spacing=12)
@@ -2349,12 +2617,19 @@ class LivePage(Gtk.ScrolledWindow):
         hero.append(ranges)
         root.append(hero)
 
-        # --- processor: its use over time, then each core's now
+        # --- processor: its use over time, where the time goes, then each core's use now
         self.cpu = ResourceCard("Processor", "computer-symbolic")
+        self.cpu_facts = Facts()
         self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
                                       max_children_per_line=8, min_children_per_line=4,
                                       column_spacing=10, row_spacing=6, homogeneous=True)
-        self.cpu.details.append(self.cores_flow)
+        self.cores_note = Gtk.Label(label="P: performance cores, for heavy work.  E: efficiency cores, "
+                                          "for light work on little power.",
+                                    xalign=0, wrap=True, visible=bool(self.core_kinds))
+        self.cores_note.add_css_class("caption")
+        self.cores_note.add_css_class("dim-label")
+        for w in (self.cpu_facts, self.cores_flow, self.cores_note):
+            self.cpu.details.append(w)
         self.core_bars = []
         root.append(self.cpu)
 
@@ -2404,6 +2679,48 @@ class LivePage(Gtk.ScrolledWindow):
             self.proc_rows.append((row, val))
         root.append(self.proc_group)
 
+    def _core_names(self, n, kinds):
+        """Each core's bar's label and tooltip: P1, P2… and E1, E2… on processors with two kinds of core."""
+        if not kinds:
+            word = "Thread" if self.smt else "Core"
+            return [(f"{word} {i + 1}", None) for i in range(n)]
+        seen, names = {"P": 0, "E": 0}, []
+        for kind in kinds:
+            seen[kind] += 1
+            names.append((f"{kind}{seen[kind]}",
+                          f"{'Performance' if kind == 'P' else 'Efficiency'} {'thread' if self.smt else 'core'} "
+                          f"{seen[kind]}"))
+        return names
+
+    def _cpu_facts(self, s, ncores):
+        """The Processor card's small readings: where the time goes, the load, and how much is running."""
+        facts = [("User", f"{s['cpu_user']:.0f}%", "Time spent running apps"),
+                 ("System", f"{s['cpu_system']:.0f}%", "Time spent in the system's kernel, working for apps "
+                                                        "and devices")]
+        if not IS_MAC:  # macOS doesn't count these
+            facts.append(("I/O wait", f"{s['cpu_iowait']:.0f}%",
+                          "Time idle while waiting for a disk: high when the disks hold everything up"))
+            self.saw_steal = self.saw_steal or s["cpu_steal"] >= 0.5
+            if self.saw_steal:
+                facts.append(("Steal", f"{s['cpu_steal']:.0f}%",
+                              "Time the host of this virtual machine gave to its other work"))
+        if s["clock"]:
+            average, fastest = s["clock"]
+            facts.append(("Clock", format_ghz(average),
+                          f"The cores' average speed now; the fastest is at {format_ghz(fastest)}"))
+        if s["load"]:
+            one, five, fifteen = s["load"]
+            facts.append(("Load", f"{one:.2f}",
+                          f"Tasks running or waiting for a core, on average: {one:.2f} over the last minute, "
+                          f"{five:.2f} over 5 minutes and {fifteen:.2f} over 15. More than {ncores} means some "
+                          "had to wait."))
+        procs, threads = s["tasks"] or (None, None)
+        if procs:
+            facts.append(("Processes", f"{procs:,}"))
+        if threads:
+            facts.append(("Threads", f"{threads:,}"))
+        return facts
+
     def _on_range(self, button, seconds):
         if button.get_active() and seconds != self.range:
             self.range = seconds
@@ -2431,15 +2748,23 @@ class LivePage(Gtk.ScrolledWindow):
 
         # Processor
         cores = s["cores"]
+        kinds = self.core_kinds if self.core_kinds and len(self.core_kinds) == len(cores) else None
         self.cpu.values[0].set_label(f"{s['cpu']:.0f}%")
-        self.cpu.sub.set_label(f"{len(cores)} threads · {self.cpu_model}")
+        if kinds and not self.smt:
+            count = f"{kinds.count('P')} performance and {kinds.count('E')} efficiency cores"
+        else:
+            count = f"{len(cores)} {'threads' if self.smt else 'cores'}"
+        self.cpu.sub.set_label(f"{count} · {self.cpu_model}")
+        self.cpu_facts.set(self._cpu_facts(s, len(cores)))
         if len(self.core_bars) != len(cores):
             while self.cores_flow.get_first_child():
                 self.cores_flow.remove(self.cores_flow.get_first_child())
             self.core_bars = []
-            for i in range(len(cores)):
-                b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-                label = Gtk.Label(label=f"Core {i + 1}", xalign=0)
+            rows = -(-len(cores) // 10)  # up to 10 to a line, the lines as even as they can be
+            self.cores_flow.set_max_children_per_line(max(-(-len(cores) // rows), 4))
+            for name, tip in self._core_names(len(cores), kinds):
+                b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, tooltip_text=tip)
+                label = Gtk.Label(label=name, xalign=0)
                 label.add_css_class("core-label")
                 label.add_css_class("dim-label")
                 bar = Gtk.LevelBar(min_value=0, max_value=1)
@@ -2449,7 +2774,9 @@ class LivePage(Gtk.ScrolledWindow):
                 b.append(label)
                 b.append(bar)
                 self.cores_flow.append(b)
+                b.get_parent().set_focusable(False)
                 self.core_bars.append(bar)
+        self.cores_note.set_visible(bool(kinds))
         for bar, u in zip(self.core_bars, cores):
             bar.set_value(u / 100)
 
