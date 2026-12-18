@@ -74,17 +74,63 @@ def read_meminfo():
     return info
 
 
-def read_net_bytes():
-    rx = tx = 0
-    with open("/proc/net/dev") as f:
+_net_kinds = {}  # interface -> what it is; asked again every minute, as adapters come and go
+_net_kinds_at = [0.0]
+
+
+def net_kind(iface):
+    """What a Linux network interface is: "wifi", "ethernet", "vpn", "virtual" or "loopback"."""
+    path = f"{SYSFS}/class/net/{iface}"
+    arp_type = _read(path + "/type")
+    if iface == "lo" or arp_type == "772":
+        return "loopback"
+    if os.path.exists(path + "/device"):  # hardware: an adapter, or a virtual machine's own
+        return "wifi" if os.path.isdir(path + "/wireless") or os.path.exists(path + "/phy80211") else "ethernet"
+    # VPNs: tun devices (IFF_TUN), WireGuard and other links without Ethernet framing, PPP, IP tunnels.
+    # A tap device (IFF_TAP) is usually a virtual machine's network card instead.
+    try:
+        tun = int(_read(path + "/tun_flags") or "", 0)  # written in hex, as "0x1001"
+    except ValueError:
+        tun = None
+    if (tun is not None and tun & 1) or arp_type in ("65534", "512", "768", "776", "778") \
+            or iface.startswith(("wg", "tun", "tailscale", "zt", "ppp", "vpn")):
+        return "vpn"
+    return "virtual"  # bridges, Docker's and virtual machines' links, VLANs
+
+
+def read_interfaces():
+    """Each network interface's bytes received and sent since boot, and what it is:
+    {iface: (in, out, kind)}."""
+    now = time.monotonic()
+    if now - _net_kinds_at[0] > 60:
+        _net_kinds.clear()
+        _net_kinds_at[0] = now
+    out = {}
+    with open(f"{PROCFS}/net/dev") as f:
         for line in f.readlines()[2:]:
             name, data = line.split(":", 1)
-            if name.strip() == "lo":
-                continue
+            name = name.strip()
+            if name not in _net_kinds:
+                _net_kinds[name] = net_kind(name)
             fields = data.split()
-            rx += int(fields[0])
-            tx += int(fields[8])
-    return rx, tx
+            out[name] = (int(fields[0]), int(fields[8]), _net_kinds[name])
+    return out
+
+
+def net_totals(interfaces):
+    """Bytes received and sent over the network hardware, from read_interfaces().
+
+    Only adapters count: a VPN's traffic also crosses the Wi-Fi or Ethernet port, and so does a
+    container's or a virtual machine's, through their bridges, so adding those up would count the same
+    bytes two or three times. Where there is no adapter at all, as inside a container, every interface but
+    loopback counts."""
+    hw = [v for v in interfaces.values() if v[2] in ("wifi", "ethernet")]
+    use = hw or [v for v in interfaces.values() if v[2] != "loopback"]
+    return sum(v[0] for v in use), sum(v[1] for v in use)
+
+
+def read_net_bytes():
+    return net_totals(read_interfaces())
 
 
 def read_cpu_temp():
@@ -311,7 +357,28 @@ def mac_read_meminfo():
             "SwapTotal": swap.xsu_total, "SwapFree": swap.xsu_avail}
 
 
-def mac_read_net_bytes():
+_if_names = {}  # interface index -> name
+
+
+def mac_net_kind(name, flags):
+    """What a macOS network interface is, by its name: en0, en1… are the Wi-Fi and Ethernet ports (and
+    Thunderbolt and USB adapters); utun, ipsec and ppp ones are VPNs; the rest are the system's own links,
+    such as AirDrop's (awdl0), bridges and virtual machines'."""
+    if flags & IFF_LOOPBACK:
+        return "loopback"
+    if re.fullmatch(r"en\d+", name):
+        return "wifi" if name == _mac_wifi_port[0] else "ethernet"
+    if name.startswith(("utun", "ipsec", "ppp", "tun", "wg", "zt")):
+        return "vpn"
+    return "virtual"
+
+
+_mac_wifi_port = [None]  # the Wi-Fi port's interface, such as "en1", once known
+
+
+def mac_read_interfaces():
+    """Each network interface's bytes received and sent since Pulse started counting, and what it is:
+    {iface: (in, out, kind)}."""
     mib = (ctypes.c_int * 6)(CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0)
     size = ctypes.c_size_t()
     if _libc.sysctl(mib, 6, None, ctypes.byref(size), None, 0):
@@ -322,7 +389,7 @@ def mac_read_net_bytes():
         raise OSError(ctypes.get_errno(), "sysctl NET_RT_IFLIST2 failed")
     # one RTM_IFINFO2 message per interface, carrying 64-bit counters, each followed by its addresses.
     # macOS rounds these counters down to whole KB for apps like Pulse (only netstat & co. see exact ones).
-    rx = tx = off = 0
+    out, off = {}, 0
     seen = set()
     while off < size.value:
         msglen, _version, kind = struct.unpack_from("HBB", buf, off)
@@ -330,14 +397,22 @@ def mac_read_net_bytes():
             break
         if kind == RTM_IFINFO2:
             ifm = IfMsgHdr2.from_buffer(buf, off)
-            if not ifm.ifm_flags & IFF_LOOPBACK:
-                seen.add(ifm.ifm_index)
-                rx += _net_total(ifm.ifm_index, 0, ifm.ifm_data.ifi_ibytes)
-                tx += _net_total(ifm.ifm_index, 1, ifm.ifm_data.ifi_obytes)
+            index = ifm.ifm_index
+            seen.add(index)
+            name = _if_names.get(index)
+            if name is None:
+                try:
+                    name = _if_names[index] = socket.if_indextoname(index)
+                except OSError:  # gone already
+                    name = f"if{index}"
+            out[name] = (_net_total(index, 0, ifm.ifm_data.ifi_ibytes),
+                         _net_total(index, 1, ifm.ifm_data.ifi_obytes), mac_net_kind(name, ifm.ifm_flags))
         off += msglen
     for key in [k for k in _net_counters if k[0] not in seen]:  # interfaces that went away
         del _net_counters[key]
-    return rx, tx
+    for index in [i for i in _if_names if i not in seen]:  # and their names: an index can come back
+        del _if_names[index]
+    return out
 
 
 # (interface index, 0 = received / 1 = sent) -> [last counter from the kernel, running total]
@@ -469,7 +544,7 @@ if IS_MAC:
 
     read_cpu_times = mac_read_cpu_times
     read_meminfo = mac_read_meminfo
-    read_net_bytes = mac_read_net_bytes
+    read_interfaces = mac_read_interfaces
     read_cpu_temp = mac_read_cpu_temp
     read_battery = mac_read_battery
     read_uptime = mac_read_uptime
@@ -2115,8 +2190,12 @@ class PulseWindow(Adw.ApplicationWindow):
         root.append(facts)
 
         # --- top processes
-        self.proc_group = Adw.PreferencesGroup(title="Busiest apps",
-                                               description="Sorted by processor use")
+        # an app's share of the whole processor, as on the Processor card; the tools people compare with
+        # count 100% for each core instead, so one app can show 8 times as much there on 8 cores
+        self.proc_group = Adw.PreferencesGroup(
+            title="Busiest apps",
+            description="Sorted by processor use. 100% is the whole processor, where "
+                        f"{'Activity Monitor' if IS_MAC else 'top'} counts 100% for each core.")
         self.proc_group.add_css_class("glass-list")
         self.proc_rows = []
         for _ in range(8):
