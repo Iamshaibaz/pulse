@@ -147,11 +147,21 @@ https://brew.sh, then run this again."
   BREW_NEW=true
 }
 
+# Whether the libadwaita in these versions, as find_python prints them, is new enough for Pulse.
+new_enough() {  # GTK major, GTK minor, libadwaita major, libadwaita minor
+  [ "$3" -gt 1 ] || { [ "$3" -eq 1 ] && [ "$4" -ge "$MIN_ADW_MINOR" ]; }
+}
+
 # A Python that can load GTK 4, libadwaita and cairo (which draws the graph), printed with its GTK and libadwaita versions.
+# On Linux, if the system's own libadwaita is too old, a newer one that the python3 on your PATH can load will do.
 find_python() {
-  local py out
+  local py out too_old=""
   for py in "$SYSTEM_PYTHON" "$(command -v python3 2>/dev/null || true)"; do
     [ -n "$py" ] && [ -x "$py" ] || continue
+    if [ "$py" != "$SYSTEM_PYTHON" ]; then
+      [ "$MAC" = false ] || continue  # Pulse.app always runs with Homebrew's
+      case "$py" in "${HOME:-/root}"/*) [ "$SYSTEM" = false ] || continue ;; esac  # other users can't run it there
+    fi
     out="$("$py" - <<'PY' 2>/dev/null
 import gi
 gi.require_version("Gtk", "4.0")
@@ -161,9 +171,14 @@ from gi.repository import Gtk, Adw
 print(Gtk.get_major_version(), Gtk.get_minor_version(), Adw.get_major_version(), Adw.get_minor_version())
 PY
 )" || continue
-    [ -n "$out" ] && { printf '%s %s\n' "$py" "$out"; return 0; }
+    out="${out##*$'\n'}"  # the last line, in case loading GTK printed something first
+    [ -n "$out" ] || continue
+    # shellcheck disable=SC2086  # four numbers, meant to split into words
+    if new_enough $out; then printf '%s %s\n' "$py" "$out"; return 0; fi
+    [ -n "$too_old" ] || too_old="$py $out"
   done
-  return 1
+  [ -n "$too_old" ] || return 1
+  printf '%s\n' "$too_old"  # so the message can say which version is there
 }
 
 # The newest release's tag, or main if there are no releases. github.com forwards /releases/latest to it,
@@ -254,10 +269,11 @@ Run this again without --no-deps to install it too, or install it from https://b
   fi
   local py gtk_maj gtk_min adw_maj adw_min
   read -r py gtk_maj gtk_min adw_maj adw_min <<<"$found"
-  if [ "$adw_maj" -lt 1 ] || { [ "$adw_maj" -eq 1 ] && [ "$adw_min" -lt "$MIN_ADW_MINOR" ]; }; then
+  if ! new_enough "$gtk_maj" "$gtk_min" "$adw_maj" "$adw_min"; then
+    [ "$MAC" = false ] || die "Homebrew's libadwaita here is $adw_maj.$adw_min, and Pulse needs 1.$MIN_ADW_MINOR or newer.
+Run 'brew upgrade libadwaita', then run this again."
     die "your system has libadwaita $adw_maj.$adw_min, and Pulse needs 1.$MIN_ADW_MINOR or newer.
-It's there in Ubuntu 24.04, Debian 13, Fedora 40, current Arch and openSUSE Tumbleweed, or newer.
-On an older system you can use Homebrew on Linux instead: brew install Iamshaibaz/pulse/pulse"
+It's there in Ubuntu 24.04, Debian 13, Fedora 40, current Arch and openSUSE Tumbleweed, or newer."
   fi
   say "Using $py (GTK $gtk_maj.$gtk_min, libadwaita $adw_maj.$adw_min)"
 
