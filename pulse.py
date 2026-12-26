@@ -2857,6 +2857,16 @@ class HistoryGraph(Gtk.DrawingArea):
             cr.curve_to(x0 + t, y0 + m[i] * t, x1 - t, y1 - m[i + 1] * t, x1, y1)
 
 
+# What the pages' widths count in: sp, pixels that grow with the system's text size. On a Mac GTK knows no text
+# size, and takes a sp for 3/4 of a pixel.
+TEXT_UNIT = Adw.LengthUnit.PX if IS_MAC else Adw.LengthUnit.SP
+
+
+def text_px(size):
+    """A size in TEXT_UNIT, in pixels."""
+    return round(Adw.LengthUnit.to_px(TEXT_UNIT, size, Gtk.Settings.get_default()))
+
+
 class SteadyLabel(Gtk.Label):
     """A label for a number that changes every second. It keeps the widest it has been, so the things
     beside it don't shift each time the number gains or loses a digit. Given widest, a value as wide as
@@ -2876,6 +2886,23 @@ class SteadyLabel(Gtk.Label):
             self.set_size_request(width, -1)
 
 
+class SteadyNote(Gtk.Label):
+    """A small line of text that wraps when it has to. At each width it keeps the most lines it has taken, so
+    a number in it can't make it wrap and unwrap, and the card grow and shrink, over and over."""
+
+    def __init__(self):
+        super().__init__(xalign=0, yalign=0, wrap=True)
+        self.add_css_class("caption")
+        self.add_css_class("dim-label")
+        self.tallest = {}  # width -> height
+
+    def do_measure(self, orientation, for_size):
+        least, natural, _, _ = Gtk.Label.do_measure(self, orientation, for_size)
+        if orientation == Gtk.Orientation.VERTICAL:
+            least = natural = self.tallest[for_size] = max(natural, self.tallest.get(for_size, 0))
+        return least, natural, -1, -1
+
+
 def open_graphs():
     """The cards whose graphs are open, by key. They start folded, to keep the page short."""
     keys = load_settings().get("open_graphs")
@@ -2885,35 +2912,37 @@ def open_graphs():
 class ResourceCard(Gtk.Box):
     """A glass card for one part of the computer: its icon and name with the reading now, a line under
     them, a graph of the reading over time, then details. With two readings in the graph (such as in and
-    out), each value at the top gets its line's coloured dot. The graph starts folded away; a button
-    opens it, and the card remembers that by its key."""
+    out), the values stand one above the other, each with its line's coloured dot. The graph starts folded
+    away; a button opens it, and the card remembers that by its key."""
 
     def __init__(self, title, icon, values=1, graph=True, key=None, widest=("100%",)):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         for cls in ("card", "glass", "big-section"):
             self.add_css_class(cls)
         self.key = key
-        head = Gtk.Box(spacing=8)
+        head = Gtk.Grid(column_spacing=8, row_spacing=8)
         img = Gtk.Image.new_from_icon_name(icon)
         img.add_css_class("dim-label")
         self.title = Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.title.add_css_class("heading")
-        head.append(img)
-        head.append(self.title)
+        head.attach(img, 0, 0, 1, 1)
+        head.attach(self.title, 1, 0, 1, 1)
         self.values = []
         for i in range(values):
+            place = Gtk.Align.START if i else Gtk.Align.CENTER  # the line under the title may wrap
             if values > 1:
-                dot = Gtk.Label(label="●", margin_start=6)
+                dot = Gtk.Label(label="●", valign=place)
                 dot.add_css_class(f"series-{'ab'[i]}")
-                head.append(dot)
+                head.attach(dot, 2, i, 1, 1)
             # one number stays at the right edge; two stay each beside its dot
-            value = SteadyLabel(label="—", xalign=1 if values == 1 else 0, widest=widest[i])
+            value = SteadyLabel(label="—", xalign=1 if values == 1 else 0, widest=widest[i], valign=place)
             value.add_css_class("title-2" if values == 1 else "title-4")
             value.add_css_class("numeric")
-            head.append(value)
+            head.attach(value, 3, i, 1, 1)
             self.values.append(value)
         self.sub = Gtk.Label(xalign=0, wrap=True)
         self.sub.add_css_class("dim-label")
+        head.attach(self.sub, 0, 1, 2 if values > 1 else 5, 1)
         self.graph = HistoryGraph()
         self.scale = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.START, margin_start=2)
         self.scale.add_css_class("caption")
@@ -2929,12 +2958,12 @@ class ResourceCard(Gtk.Box):
             self.fold_btn.add_css_class("flat")
             self.fold_btn.add_css_class("fold")
             self.fold_btn.connect("clicked", self._on_fold)
-            head.append(self.fold_btn)
+            head.attach(self.fold_btn, 4, 0, 1, 1)
             self._show_fold(shown)
         else:  # the room of the button, so this card's number lines up with the others'
-            head.append(Gtk.Box(css_classes=["fold"]))
+            head.attach(Gtk.Box(css_classes=["fold"]), 4, 0, 1, 1)
         self.details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
-        for w in (head, self.sub, self.graph_area, self.details):
+        for w in (head, self.graph_area, self.details):
             self.append(w)
 
     def _on_fold(self, _button):
@@ -2958,29 +2987,32 @@ class ResourceCard(Gtk.Box):
         self.scale.set_label(scale or "")
         self.scale.set_visible(bool(scale))
 
+    def folded_height(self, width):
+        """How tall the card is at this width with its graph folded, whether it is or not."""
+        height = self.measure(Gtk.Orientation.VERTICAL, width)[1]
+        if self.graph_area.get_visible():
+            height -= self.graph_area.measure(Gtk.Orientation.VERTICAL, width)[1] + self.get_spacing()
+        return height
+
 
 class InfoRow(Gtk.Box):
-    """A line in a card's details: a name with a note under it, a value at the right, and if asked a
-    level bar across the bottom."""
+    """A line in a card's details: a name with its value at the right, a note under them, and if asked a
+    level bar across the bottom. The note has a line of its own, so that a longer value can't make it wrap."""
 
     def __init__(self, bar=False):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         line = Gtk.Box(spacing=12)
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
-        self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
-        self.note = Gtk.Label(xalign=0, wrap=True)
-        self.note.add_css_class("caption")
-        self.note.add_css_class("dim-label")
-        text.append(self.title)
-        text.append(self.note)
-        self.value = SteadyLabel(xalign=1, valign=Gtk.Align.CENTER, justify=Gtk.Justification.RIGHT)
+        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.value = SteadyLabel(xalign=1)
         self.value.add_css_class("numeric")
-        line.append(text)
+        line.append(self.title)
         line.append(self.value)
+        self.note = SteadyNote()
         self.append(line)
+        self.append(self.note)
         self.bar = None
         if bar:
-            self.bar = Gtk.LevelBar(min_value=0, max_value=1)
+            self.bar = Gtk.LevelBar(min_value=0, max_value=1, margin_top=3)
             self.bar.add_offset_value("low", 0.6)
             self.bar.add_offset_value("high", 0.85)
             self.bar.add_offset_value("full", 1.0)
@@ -2999,9 +3031,15 @@ class Facts(Gtk.FlowBox):
     """Small readings side by side, each a caption over its value, wrapping onto more lines when the card
     is narrow."""
 
+    # values as wide as each reading gets: with room for them from the start, none moves to another line later
+    WIDEST = {"User": "100%", "System": "100%", "I/O wait": "100%", "Steal": "100%", "Clock": "9.99 GHz",
+              "Load": "99.99", "Temperature": "100 °C", "Processes": "9,999", "Threads": "99,999",
+              "Pressure": "Warning", "Router": "No answer", "Health": "100%", "Cycles": "9,999", "Power": "999.9 W"}
+
     def __init__(self):
         super().__init__(selection_mode=Gtk.SelectionMode.NONE, column_spacing=22, row_spacing=8,
-                         min_children_per_line=2, max_children_per_line=8)
+                         min_children_per_line=2, max_children_per_line=8,
+                         can_focus=False)  # nothing to do there: Tab goes past
         self.add_css_class("facts")
         self.keys, self.cells = [], []  # captions; (box, value label) for each
 
@@ -3020,12 +3058,11 @@ class Facts(Gtk.FlowBox):
                                     label=f'<span foreground="{colour}">●</span> {text}' if colour else text)
                 caption.add_css_class("caption")
                 caption.add_css_class("dim-label")
-                value = SteadyLabel(xalign=0)
+                value = SteadyLabel(xalign=0, widest=self.WIDEST.get(item[0], "1023.9 MB"))
                 value.add_css_class("numeric")
                 box.append(caption)
                 box.append(value)
                 self.append(box)
-                box.get_parent().set_focusable(False)  # nothing to do there: Tab goes past
                 self.cells.append((box, value))
         for (box, value), item in zip(self.cells, items):
             value.set_label(item[1])
@@ -3282,7 +3319,7 @@ class SpecsPage(Adw.BreakpointBin):
         self.disk_speed = None
         self.scroller = Gtk.ScrolledWindow(vexpand=True)
         self.set_child(self.scroller)
-        clamp = Adw.Clamp(maximum_size=1100, tightening_threshold=800)  # wider than Live: two columns
+        clamp = Adw.Clamp(maximum_size=1100, tightening_threshold=800, unit=TEXT_UNIT)
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
                             margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
         clamp.set_child(self.root)
@@ -3314,7 +3351,8 @@ class SpecsPage(Adw.BreakpointBin):
         for half in self.halves:
             self.columns.append(half)
         self.root.append(self.columns)
-        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 700sp"))
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.new_length(
+            Adw.BreakpointConditionLengthType.MAX_WIDTH, 700, TEXT_UNIT))
         narrow.add_setter(self.columns, "orientation", Gtk.Orientation.VERTICAL)
         narrow.add_setter(self.columns, "homogeneous", False)  # or the first half gets the second's height
         self.add_breakpoint(narrow)
@@ -3473,12 +3511,14 @@ class Worker:
     def __init__(self):
         self.latest = {}  # name -> the latest reading, once taken
         self.jobs = []
-        self.showing = set()  # the page on screen: some readings are only worth taking for it
+        self.showing = {"live"}  # the page on screen: some readings are only worth taking for it
+        self.settled = threading.Event()  # set once the first readings are in
         self._wake = threading.Event()
 
-    def add(self, name, every, read, page=None):
-        """Take read() every so many seconds, or only while page is on screen."""
-        self.jobs.append({"name": name, "every": every, "read": read, "page": page, "due": 0.0, "failed": False})
+    def add(self, name, every, read, page=None, after=0):
+        """Take read() every so many seconds, or only while page is on screen; the first time after so many."""
+        self.jobs.append({"name": name, "every": every, "read": read, "page": page,
+                          "due": time.monotonic() + after, "failed": False})
 
     def start(self):
         threading.Thread(target=self._run, name="pulse-worker", daemon=True).start()
@@ -3501,6 +3541,7 @@ class Worker:
                     job["failed"] = True
                     self.latest[job["name"]] = None
                 job["due"] = time.monotonic() + job["every"]
+            self.settled.set()
             self._wake.wait(0.5)
             self._wake.clear()
 
@@ -3546,9 +3587,10 @@ class Sampler:
         self.worker = worker = Worker()
         worker.add("addresses", 5, read_addresses)
         worker.add("router", 15, read_gateway)
-        # only the router is asked, and only while the Live page shows
+        # only the router is asked, and only while the Live page shows; a silent one takes a second, so it
+        # isn't among the first readings, which the window waits for
         worker.add("ping", 5, lambda: ping_ms(worker.latest["router"][0]) if worker.latest.get("router") else None,
-                   page="live")
+                   page="live", after=1)
         worker.add("wifi", 3, read_wifi, page="live")
         worker.add("link speeds", 30, lambda: read_link_speeds(self.prev["net"]))
         worker.add("graphics", 1 if IS_MAC else 2, read_gpus)  # Linux's may look through every app's files
@@ -3755,17 +3797,23 @@ def reveal(path):
     Gtk.FileLauncher(file=Gio.File.new_for_path(path)).open_containing_folder(None, None, done)
 
 
-class LivePage(Gtk.ScrolledWindow):
+class LivePage(Adw.BreakpointBin):
     """The Live page: a card for each part of the computer with its reading now and a graph of the last
-    minute, 10 minutes or hour, then the battery and the sensors."""
+    minute, 10 minutes or hour, then the battery and the sensors. The cards stand in up to three columns,
+    as many as the page has room for."""
+
+    COLUMN = 375  # the narrowest a column gets
+    WIDEST = 1500  # the widest the page gets
+    GAP, EDGE = 14, 18  # between the cards, and around them
 
     def __init__(self):
-        super().__init__(vexpand=True)
-        clamp = Adw.Clamp(maximum_size=900)
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
-                       margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        super().__init__(width_request=360, height_request=200)  # a breakpoint bin needs its smallest size
+        clamp = Adw.Clamp(maximum_size=self.WIDEST, tightening_threshold=self.WIDEST, unit=TEXT_UNIT)
+        self.root = root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=self.GAP, margin_top=self.EDGE,
+                                   margin_bottom=self.EDGE, margin_start=self.EDGE, margin_end=self.EDGE)
         clamp.set_child(root)
-        self.set_child(clamp)
+        self.scroller = Gtk.ScrolledWindow(child=clamp)
+        self.set_child(self.scroller)
         self.history = None
         self.os_name = read_os_name()
         self.cpu_model = read_cpu_model()
@@ -3803,7 +3851,7 @@ class LivePage(Gtk.ScrolledWindow):
         self.cpu_facts = Facts()
         self.cores_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
                                       max_children_per_line=8, min_children_per_line=4,
-                                      column_spacing=10, row_spacing=6, homogeneous=True)
+                                      column_spacing=10, row_spacing=6, homogeneous=True, can_focus=False)
         self.cores_note = Gtk.Label(label="P: performance cores, for heavy work.  E: efficiency cores, "
                                           "for light work on little power.",
                                     xalign=0, wrap=True, visible=bool(self.core_kinds))
@@ -3812,18 +3860,17 @@ class LivePage(Gtk.ScrolledWindow):
         for w in (self.cpu_facts, self.cores_flow, self.cores_note):
             self.cpu.details.append(w)
         self.core_bars = []
-        root.append(self.cpu)
 
         # --- memory: what it holds and how short it is, with swap under it
         self.mem = ResourceCard("Memory", "media-flash-symbolic", key="mem")
         self.mem_bar = StackBar()
         self.mem_facts = Facts()
         self.swap = InfoRow(bar=True)
-        self.swap.set_tooltip_text("Swap is disk space for memory that apps haven't used lately. "
-                                   "Writing out to it all the time means memory is short.")
+        self.swap.set_tooltip_text("Swap is disk space for memory that apps haven't used lately: out is what's "
+                                   "written to it now, and in what's read back. Writing out all the time means "
+                                   "memory is short.")
         for w in (self.mem_bar, self.mem_facts, self.swap):
             self.mem.details.append(w)
-        root.append(self.mem)
 
         # --- graphics: where a GPU tells how busy it is
         self.gpu = ResourceCard("Graphics", "video-display-symbolic", key="gpu")
@@ -3832,48 +3879,102 @@ class LivePage(Gtk.ScrolledWindow):
         for w in (self.gpu_facts, self.gpu_rows):
             self.gpu.details.append(w)
         self.gpu.set_visible(False)
-        root.append(self.gpu)
 
         # --- network: received and sent, then each connection
         self.net = ResourceCard("Network", "network-transmit-receive-symbolic", values=2, key="net",
-                                widest=("↓ 999.9 MB/s", "↑ 999.9 MB/s"))
+                                widest=("↓ 1023.9 MB/s", "↑ 1023.9 MB/s"))
         self.net.sub.set_label("Received ↓ and sent ↑")
         self.net_facts = Facts()
         self.net_rows = RowList()
         for w in (self.net_facts, self.net_rows):
             self.net.details.append(w)
-        root.append(self.net)
 
         # --- disks: how fast they read and write, each disk, then each volume's space
         self.disk = ResourceCard("Disks", "drive-harddisk-symbolic", values=2, key="disk",
-                                 widest=("R 999.9 MB/s", "W 999.9 MB/s"))
+                                 widest=("R 1023.9 MB/s", "W 1023.9 MB/s"))
         self.disk_rows = RowList()
         space = Gtk.Label(label="Space", xalign=0, margin_top=6)
         space.add_css_class("heading")
         self.volumes = RowList(bar=True)
         for w in (self.disk_rows, space, self.volumes):
             self.disk.details.append(w)
-        root.append(self.disk)
 
         # --- battery: its charge over time, and how it is doing
         self.battery = ResourceCard("Battery", "battery-symbolic", key="battery")
         self.battery_facts = Facts()
         self.battery.details.append(self.battery_facts)
         self.battery.set_visible(False)
-        root.append(self.battery)
 
         # --- sensors: temperatures, fans and power draw
         self.sensors = ResourceCard("Sensors", "pulse-temperature-symbolic", graph=False, widest=("100 °C",))
         self.sensor_rows = RowList()
         self.sensors.details.append(self.sensor_rows)
         self.sensors.set_visible(False)
-        root.append(self.sensors)
+
+        # --- the cards in their columns: each is a box of its own, so Tab goes down one, then the next
+        self.cards = (self.cpu, self.mem, self.gpu, self.net, self.disk, self.battery, self.sensors)
+        self.columns = [Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=self.GAP) for _ in range(3)]
+        self.side_by_side = Gtk.Grid(column_spacing=self.GAP, column_homogeneous=True)
+        self.side_by_side.attach(self.columns[0], 0, 0, 1, 1)
+        root.append(self.side_by_side)
+        for card in self.cards:
+            self.columns[0].append(card)
+        self.count, self.arranged = 1, None  # how many columns; what the cards were last arranged for
+        fits = {}
+        for count in (2, 3):  # the last one that fits is taken
+            fits[count] = Adw.Breakpoint.new(Adw.BreakpointCondition.new_length(
+                Adw.BreakpointConditionLengthType.MIN_WIDTH, self._width_for(count), TEXT_UNIT))
+            self.add_breakpoint(fits[count])
+        self.connect("notify::current-breakpoint", lambda *_: self._arrange(
+            next((count for count in fits if fits[count] == self.get_current_breakpoint()), 1)))
+
+    def _width_for(self, count):
+        """The width this many columns need."""
+        return count * self.COLUMN + (count - 1) * self.GAP + 2 * self.EDGE
+
+    def _arrange(self, count):
+        """Stand the cards in this many columns, in order down each, cut where the tallest column comes out
+        shortest. Only another number of columns or another set of cards moves them: a number, a row or an
+        opened graph makes a card taller, but never moves one while you look at it."""
+        self.count = count
+        now = count, [card for card in self.cards if card.get_visible()]
+        if now == self.arranged:
+            return
+        self.arranged = now
+        heights = [card.folded_height(text_px(self.COLUMN)) + self.GAP if card.get_visible() else 0
+                   for card in self.cards]
+
+        def split(cuts):
+            ends = (0, *cuts, len(heights))
+            return [slice(*pair) for pair in zip(ends, ends[1:])]
+
+        # of every way to cut the row of cards: the tallest column counts first, then the next
+        best = min(map(split, itertools.combinations(range(1, len(heights)), count - 1)),
+                   key=lambda parts: sorted((sum(heights[part]) for part in parts), reverse=True))
+        for column in self.columns[1:]:
+            if column.get_parent():
+                self.side_by_side.remove(column)  # a hidden one would still take its share of the width
+        for i, column in enumerate(self.columns[:count]):
+            if i:
+                self.side_by_side.attach(column, i, 0, 1, 1)
+            for card in self.cards[best[i]]:
+                card.get_parent().remove(card)
+                column.append(card)
+
+    def height_at(self, width):
+        """How tall the whole page is when it is this wide."""
+        count = self.count
+        self._arrange(next((n for n in (3, 2) if width >= text_px(self._width_for(n))), 1))
+        height = self.root.measure(Gtk.Orientation.VERTICAL, min(math.floor(width), text_px(self.WIDEST)))[1]
+        self._arrange(count)
+        return height
 
     def _core_names(self, n, kinds):
-        """Each core's bar's label and tooltip: P1, P2… and E1, E2… on processors with two kinds of core."""
+        """Each core's bar's label and tooltip: 1, 2…, or P1, P2… and E1, E2… on processors with two kinds of
+        core."""
         if not kinds:
             word = "Thread" if self.smt else "Core"
-            return [(f"{word} {i + 1}", None) for i in range(n)]
+            return [(f"{i + 1}", f"{word} {i + 1}") for i in range(n)]
         seen, names = {"P": 0, "E": 0}, []
         for kind in kinds:
             seen[kind] += 1
@@ -4066,7 +4167,6 @@ class LivePage(Gtk.ScrolledWindow):
                 b.append(label)
                 b.append(bar)
                 self.cores_flow.append(b)
-                b.get_parent().set_focusable(False)
                 self.core_bars.append(bar)
         self.cores_note.set_visible(bool(kinds))
         for bar, u in zip(self.core_bars, cores):
@@ -4082,8 +4182,7 @@ class LivePage(Gtk.ScrolledWindow):
         if s["pressure"]:
             facts.append(("Pressure", *s["pressure"]))
         self.mem_facts.set(facts)
-        traffic = (f"{human_bytes(s['swap_in'], True)} read back, {human_bytes(s['swap_out'], True)} "
-                   "written out")
+        traffic = f"{human_bytes(s['swap_in'], True)} in, {human_bytes(s['swap_out'], True)} out"
         if s["swap_total"]:
             self.swap.set("Swap", f"{human_bytes(s['swap_used'])} of {human_bytes(s['swap_total'])} in use · "
                                   f"{traffic}",
@@ -4147,6 +4246,7 @@ class LivePage(Gtk.ScrolledWindow):
         self._show_battery(s["battery_info"])
         self._show_sensors(s["sensors"])
 
+        self._arrange(self.count)  # a card may have come or gone
         self._show_graphs()
 
 
@@ -4383,7 +4483,6 @@ class PulseWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Pulse")
         self.zoom = saved_zoom()
-        self.set_default_size(*self._default_size())
         # the glass colours follow the system's light or dark style, also when it changes later,
         # and High Contrast turns the glass off
         style = Adw.StyleManager.get_default()
@@ -4392,7 +4491,7 @@ class PulseWindow(Adw.ApplicationWindow):
         self._on_style(style)
 
         toolbar = Adw.ToolbarView()
-        header = Adw.HeaderBar()
+        self.header = header = Adw.HeaderBar()
         self.pause_btn = Gtk.ToggleButton(icon_name="media-playback-pause-symbolic",
                                           tooltip_text="Pause updates")
         self.pause_btn.connect("toggled", self._on_pause)
@@ -4439,12 +4538,21 @@ class PulseWindow(Adw.ApplicationWindow):
         self.connect("close-request", self._on_close)
 
         self.sampler = Sampler()
-        self.sampler.worker.show(self.stack.get_visible_child_name())
         self.paused = False
         self.last_sample = None
         # No update right away: the readings above are only milliseconds old, which would make the
-        # first CPU, network and process numbers wrong. The timer's first update comes a full interval later.
+        # first CPU, network and process numbers wrong.
+        GLib.timeout_add(300, self._open)
+
+    def _open(self):
+        """Show the window, with its first numbers in place: then it can be as big as its cards need, and
+        none of them comes in later and moves the others."""
+        self.sampler.worker.settled.wait(0.7)  # they're in by now, or else a card comes later after all
+        self._tick()
+        self.set_default_size(*self._default_size())
+        self.present()
         GLib.timeout_add(REFRESH_MS, self._tick)
+        return False
 
     # ------------------------------------------------------------ updates
     def _on_style(self, style, *_):
@@ -4533,16 +4641,16 @@ class PulseWindow(Adw.ApplicationWindow):
                                          else f"Record each second's readings to a file ({key})")
 
     def _default_size(self):
-        """820 x 720, or bigger when zoomed in, so the pages keep their layout, up to most of the screen."""
-        if self.zoom <= 1:
-            return 820, 720
-        width, height = round(820 * self.zoom), round(720 * self.zoom)
+        """Wide enough for three columns of cards and as tall as they need, so that the whole Live page shows
+        without scrolling, up to most of the screen."""
+        width, height = round(text_px(1400) * self.zoom), math.inf
         monitor = Gdk.Display.get_default().get_monitors().get_item(0)
         if monitor:
             screen = monitor.get_geometry()
-            width = min(width, max(820, screen.width * 9 // 10))
-            height = min(height, max(720, screen.height * 9 // 10))
-        return width, height
+            width, height = min(width, screen.width * 94 // 100), screen.height * 94 // 100
+        needed = self.header.measure(Gtk.Orientation.VERTICAL, -1)[1] + self.zoom * (
+            self.live.height_at(width / self.zoom) + 122)  # and room to open one more graph
+        return width, min(math.ceil(needed), height)
 
     def _on_zoom(self, _action, _param, step):
         if step > 0:
@@ -4616,8 +4724,11 @@ class PulseApp(Adw.Application):
             self.set_accels_for_action(action, [mod + key for mod in mods for key in keys])
         if IS_MAC:
             set_dock_icon(os.path.join(ICON_DIR, "Pulse.icns"))
-        win = self.props.active_window or PulseWindow(self)
-        win.present()
+        win = self.props.active_window
+        if not win:
+            PulseWindow(self)  # it shows itself, once it has its first numbers
+        elif win.get_visible():
+            win.present()
 
 
 if __name__ == "__main__":
