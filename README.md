@@ -9,8 +9,10 @@
 It shows what each part of your computer is doing, which apps are using it, and what it is made of.</p>
 
 <p align="center">
-  <img src="docs/macos-dark.png" alt="Pulse's Live page on macOS in dark mode: the Processor and Memory cards, with their graphs open" width="49%">
-  <img src="docs/macos-light.png" alt="Pulse's Live page on macOS in light mode: the Graphics, Network, Disk and Sensors cards, with their graphs folded" width="49%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/macos-dark.png">
+    <img src="docs/macos-light.png" alt="Pulse's Live page on a Mac: the Processor, Memory, Graphics, Network, Disk and Sensors cards side by side in three columns, most with their graphs open" width="100%">
+  </picture>
 </p>
 
 ## Install
@@ -90,9 +92,9 @@ your zoom.
 
 ### Live
 
-<img src="docs/linux.png" alt="Pulse's Live page on Linux: the Processor card with its graph open, then the Memory, Network and Disks cards, folded" width="46%" align="right">
+<p align="center"><img src="docs/linux.png" alt="Pulse's Live page on a Linux laptop: the Processor, Memory, Graphics, Network, Disk, Battery and Sensors cards in three columns, with the graphs of the processor and the battery over the last hour" width="100%"></p>
 
-A card for each part of your computer:
+A card for each part of your computer, side by side so that you see them all at once:
 
 - **Processor**: how busy it is and where the time goes (apps, the system, waiting for the disk), the
   load, clock speed and temperature, and each core, with performance and efficiency cores named
@@ -105,6 +107,9 @@ A card for each part of your computer:
 - **Disks**: read and write speeds, for each disk, and the free space on every volume
 - **Battery**, on laptops: charge, time left, health, charge cycles and power
 - **Sensors**: temperatures, fans and power draw, and on a Mac, macOS's thermal state
+
+The window opens wide enough to show every card without scrolling, as far as your screen has the room.
+The cards stand in three columns, and in two or one when you make the window narrower or zoom in.
 
 Every card but Sensors has a graph of the last minute, 10 minutes or hour. The graphs start folded, to
 keep the page short: the arrow at the right of a card opens its graph, and Pulse remembers which ones
@@ -120,8 +125,6 @@ page.
 On Linux, Pulse reads everything directly from `/proc` and `/sys`. On macOS it asks the kernel through
 Python's built-in `ctypes`. It needs no admin rights on either.
 
-<br clear="right">
-
 ### Apps
 
 Every app with its share of the processor, its memory, threads and disk traffic, and on a Mac its
@@ -133,7 +136,7 @@ CPU % is the share of the whole processor, as on the Processor card. Activity Mo
 
 ### Specs
 
-<p align="center"><img src="docs/macos-specs.png" alt="Pulse's Specs page on a Mac mini" width="80%"></p>
+<p align="center"><img src="docs/macos-specs.png" alt="Pulse's Specs page on a Mac mini" width="100%"></p>
 
 - **Processor**: model, cores (performance and efficiency cores, where a chip has both), threads, and top speed
 - **Memory**: size, type (such as DDR5 or LPDDR5X), speed, maker, and the slots in use
